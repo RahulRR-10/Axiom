@@ -27,16 +27,10 @@ import type {
 } from "../../../../shared/types";
 import type { PDFTool } from "./PDFToolbar";
 import { PDFToolbar } from "./PDFToolbar";
-import { FloatingActionBar } from "../FloatingActionBar";
+import { FloatingActionBar, buildHighlightFromSelection } from "../FloatingActionBar";
 import { AnnotationLayer } from "./AnnotationLayer";
 import { Copy, Highlighter, Send, Search as SearchIcon, Camera, ExternalLink, StickyNote } from "lucide-react";
-import {
-  NotePickerPopover,
-  getSessionDefault,
-  setSessionDefault,
-  syncSessionVault,
-} from "../NotePickerPopover";
-import { buildHighlightFromSelection } from "../FloatingActionBar";
+import { NotePickerPopover } from "../NotePickerPopover";
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 require("../../../styles/pdf-text-layer.css");
 
@@ -162,21 +156,31 @@ const PDFPage = React.memo(function PDFPage({
     div: null,
   }).current;
 
+  /* Track whether a size change is rotation (non-uniform) — the render effect
+     uses this to decide whether to blank the canvas early or defer sizing. */
+  const sizeChangeIsRotation = useRef(false);
+
   /* Scale existing canvas content before paint so there is no blank/flash frame
-     while the async re-render is in flight (e.g. during zoom). */
+     while the async re-render is in flight (e.g. during zoom).
+     For rotation (non-uniform) we signal the render effect to blank early. */
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const prevCssW = parseFloat(canvas.style.width || "0");
     const prevCssH = parseFloat(canvas.style.height || "0");
+    const sx = cssWidth / prevCssW;
+    const sy = cssHeight / prevCssH;
+    const uniform = Math.abs(sx - sy) < 0.001;
+    sizeChangeIsRotation.current = !uniform;
     if (
+      uniform &&
       prevCssW > 0 &&
       prevCssH > 0 &&
       canvas.width > 0 &&
       (prevCssW !== cssWidth || prevCssH !== cssHeight)
     ) {
       canvas.style.transformOrigin = "top left";
-      canvas.style.transform = `scale(${cssWidth / prevCssW}, ${cssHeight / prevCssH})`;
+      canvas.style.transform = `scale(${sx}, ${sy})`;
     }
   }, [cssWidth, cssHeight]);
 
@@ -226,6 +230,17 @@ const PDFPage = React.memo(function PDFPage({
       const dpr = Math.min(rawDpr, 2);
       const cssViewport = page.getViewport({ scale, rotation });
       const canvasViewport = page.getViewport({ scale: scale * dpr, rotation });
+
+      // For rotation: blank the canvas immediately at the new size so the browser
+      // doesn't stretch old content to the wrong aspect ratio during async render.
+      if (sizeChangeIsRotation.current) {
+        canvas.width = Math.floor(canvasViewport.width);
+        canvas.height = Math.floor(canvasViewport.height);
+        canvas.style.width = `${cssWidth}px`;
+        canvas.style.height = `${cssHeight}px`;
+        canvas.style.transform = "";
+        canvas.style.transformOrigin = "";
+      }
 
       // Render into an offscreen canvas so the visible canvas is never blank.
       const offscreen = document.createElement("canvas");
@@ -325,8 +340,6 @@ const PDFPage = React.memo(function PDFPage({
       const cachedSel = window.getSelection();
 
       type HitBand = { left: number; top: number; right: number; bottom: number };
-      const strictBandCache = new WeakMap<HTMLElement, HitBand[]>();
-      const looseBandCache = new WeakMap<HTMLElement, HitBand[]>();
 
       const onSelectStart = (evt: Event) => {
         evt.preventDefault();
@@ -361,17 +374,13 @@ const PDFPage = React.memo(function PDFPage({
       };
 
       const getSpanHitBands = (span: HTMLElement, strict: boolean): HitBand[] => {
-        const cache = strict ? strictBandCache : looseBandCache;
-        const cached = cache.get(span);
-        if (cached) return cached;
-
         const bands: HitBand[] = [];
         const rects = span.getClientRects();
         for (const rect of rects) {
           const maxInset = Math.max(0, rect.height / 2 - 1);
           const verticalInset = strict
             ? Math.min(Math.max(rect.height * 0.08, 0.5), maxInset)
-            : Math.min(Math.max(rect.height * 0.01, 0), maxInset);
+            : 0;
           const horizontalInset = strict
             ? Math.min(Math.max(rect.width * 0.005, 0), 0.5)
             : 0;
@@ -386,7 +395,6 @@ const PDFPage = React.memo(function PDFPage({
           }
         }
 
-        cache.set(span, bands);
         return bands;
       };
 
@@ -1088,7 +1096,7 @@ export const PDFViewer: React.FC<Props> = ({
           }
           const scrollTop = scrollRef.current.scrollTop;
           const viewportH = scrollRef.current.clientHeight;
-          const pageH = Math.floor(pageMeta.height * zoom) + PAGE_GAP;
+      const pageH = Math.floor((rotation % 180 === 0 ? pageMeta.height : pageMeta.width) * zoom) + PAGE_GAP;
           if (pageH > 0 && viewportH > 0) {
             const firstVisible = Math.max(
               1,
@@ -1964,7 +1972,7 @@ export const PDFViewer: React.FC<Props> = ({
     const computeRange = () => {
       const scrollTop = el.scrollTop;
       const viewportH = el.clientHeight;
-      const pageH = Math.floor(pageMeta.height * zoom) + PAGE_GAP;
+      const pageH = Math.floor((rotation % 180 === 0 ? pageMeta.height : pageMeta.width) * zoom) + PAGE_GAP;
       // Skip when hidden (display:none) — viewportH is 0 and we'd compute
       // a bogus range that replaces real pages with blank placeholders.
       if (pageH <= 0 || viewportH <= 0) return;
@@ -2000,7 +2008,18 @@ export const PDFViewer: React.FC<Props> = ({
     computeRange();
     el.addEventListener("scroll", computeRange, { passive: true });
     return () => el.removeEventListener("scroll", computeRange);
-  }, [pageMeta, zoom, numPages]);
+  }, [pageMeta, zoom, numPages, rotation]);
+
+  /* ── Scroll to current page when rotation changes ─────────────────────────── */
+  const rotationRef = useRef(rotation);
+  useEffect(() => {
+    if (rotation === rotationRef.current) return;
+    rotationRef.current = rotation;
+    if (scrollRef.current && pageMeta) {
+      const pageH = Math.floor((rotation % 180 === 0 ? pageMeta.height : pageMeta.width) * zoom) + PAGE_GAP;
+      scrollRef.current.scrollTop = (currentPage - 1) * pageH;
+    }
+  }, [rotation, currentPage, zoom, pageMeta]);
 
   /* ── Refit scale + force re-render when container goes hidden → visible ──── */
   useEffect(() => {
