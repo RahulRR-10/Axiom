@@ -156,6 +156,38 @@ const PDFPage = React.memo(function PDFPage({
     div: null,
   }).current;
 
+  /* Visibility tracker — triggers re-render when page wrapper becomes visible
+     after being hidden (e.g. tab switch, GPU bitmap discard). */
+  const [visibilityTick, setVisibilityTick] = useState(0);
+  const wasPageVisibleRef = useRef(false);
+
+  /* IntersectionObserver: when the wrapper becomes visible after being hidden,
+     increment visibilityTick to force the render effect to re-run and
+     re-paint the canvas (GPU-backed bitmaps may have been discarded). */
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            if (!wasPageVisibleRef.current) {
+              wasPageVisibleRef.current = true;
+            } else {
+              // Was previously visible, became hidden, now visible again
+              setVisibilityTick((t) => t + 1);
+            }
+          } else {
+            wasPageVisibleRef.current = false;
+          }
+        }
+      },
+      { threshold: 0 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   /* Track whether a size change is rotation (non-uniform) — the render effect
      uses this to decide whether to blank the canvas early or defer sizing. */
   const sizeChangeIsRotation = useRef(false);
@@ -217,7 +249,7 @@ const PDFPage = React.memo(function PDFPage({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let renderTask: any = null;
 
-    (async () => {
+    const doRender = async () => {
       const page = await pdf.getPage(pageNum);
       if (cancelled) {
         page.cleanup();
@@ -287,6 +319,18 @@ const PDFPage = React.memo(function PDFPage({
         return;
       }
       ctx.drawImage(offscreen, 0, 0);
+
+      // Verify canvas has actual pixel data — GPU may have discarded the bitmap
+      // while the tab was hidden.  If the canvas is blank, schedule a retry.
+      try {
+        const pixel = ctx.getImageData(0, 0, 1, 1);
+        if (pixel.data[3] === 0 && visibilityTick > 0) {
+          // Canvas appears blank (fully transparent) after a visibility transition
+          setVisibilityTick((t) => t + 1);
+        }
+      } catch {
+        // getImageData may throw if canvas is tainted — ignore
+      }
 
       textLayerDiv.innerHTML = "";
       textLayerDiv.style.setProperty("--scale-factor", `${scale}`);
@@ -736,7 +780,8 @@ const PDFPage = React.memo(function PDFPage({
       cleanupSelectionRef.div = textLayerDiv;
 
       page.cleanup();
-    })().catch(console.error);
+    };
+    doRender().catch(console.error);
 
     return () => {
       cancelled = true;
@@ -786,7 +831,7 @@ const PDFPage = React.memo(function PDFPage({
       cleanupSelectionRef.dblclick = null;
       cleanupSelectionRef.div = null;
     };
-  }, [pdf, pageNum, scale, cssWidth, cssHeight, rotation, _renderNonce]);
+  }, [pdf, pageNum, scale, cssWidth, cssHeight, rotation, _renderNonce, visibilityTick]);
 
   return (
     <div
@@ -990,6 +1035,8 @@ export const PDFViewer: React.FC<Props> = ({
   const isPanning = useRef(false);
   const panStart = useRef({ x: 0, y: 0, scrollLeft: 0, scrollTop: 0 });
   const prevActiveRef = useRef(isActive);
+  const prevActiveInRenderRef = useRef(isActive);
+  prevActiveInRenderRef.current = isActive;
   // Keep a ref to the latest DB annotations so onAnnotationUpdated can check
   // whether an annotation is already persisted without needing it as a dep.
   const annotationsRef = useRef<Annotation[]>([]);
@@ -1118,6 +1165,56 @@ export const PDFViewer: React.FC<Props> = ({
       }
     }
   }, [isActive, pageMeta, loading, zoom, numPages]);
+
+  /* ── Guard against stale tab activation (React batching edge case) ─────────
+     React may batch multiple state updates so the effect above sees
+     wasActive === isActive === true on the first run.  This secondary guard
+     runs synchronously before paint and compares the ref value (updated at
+     render time) against the committed value.  If they diverge, the tab
+     just became active but the effect hasn't fired yet — force a repaint. */
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !isActive || loading || !pageMeta) return;
+    // If the ref says active but prevActiveRef is still false, the effect
+    // hasn't run yet for this activation — bump renderNonce now.
+    if (prevActiveInRenderRef.current && !prevActiveRef.current) {
+      // Force immediate repaint before paint so no blank frame is shown
+      setRenderNonce((n) => n + 1);
+      prevActiveRef.current = true;
+    }
+  });
+
+  /* ── IntersectionObserver on scroll container ─────────────────────────────
+     Detects when the entire viewer becomes visible after a tab switch or
+     window minimize/restore.  Forces all canvases to re-paint in case GPU
+     discarded their backing bitmaps while hidden.  Works even if the
+     per-page IntersectionObservers miss the transition (e.g. pages outside
+     the visible range are placeholders with no wrapper mounted). */
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    let wasVisible = el.isConnected && el.clientWidth > 0 && el.clientHeight > 0;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            if (!wasVisible) {
+              wasVisible = true;
+              // Slight delay to let the browser finish laying out the elements
+              requestAnimationFrame(() => {
+                setRenderNonce((n) => n + 1);
+              });
+            }
+          } else {
+            wasVisible = false;
+          }
+        }
+      },
+      { threshold: 0 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   /* ── Guard against DOM-reorder scroll resets (e.g. tab drag) ──────────────
      When React reorders sibling components (same key, different position in
