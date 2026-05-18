@@ -3,6 +3,8 @@ import type { WebContents } from 'electron';
 const SELECTORS: Record<string, string[]> = {
     chatgpt: [
         '#prompt-textarea',
+        'div.ProseMirror[contenteditable="true"]',
+        'div[contenteditable="true"][role="textbox"]',
         'textarea',
         '[contenteditable="true"]',
     ],
@@ -24,11 +26,16 @@ const SELECTORS: Record<string, string[]> = {
 
 // Providers where we use native webContents.insertText() instead of
 // execCommand (Quill ignores execCommand and paste is blocked without a gesture)
-const NATIVE_INSERT_PROVIDERS = new Set(['gemini']);
+const NATIVE_INSERT_PROVIDERS = new Set(['gemini', 'chatgpt']);
 
 // For providers whose input doesn't respond to synthetic Enter keys,
 // we find and click the send button directly.
 const SUBMIT_SELECTORS: Record<string, string[]> = {
+    chatgpt: [
+        'button[data-testid="send-button"]',
+        'button[aria-label*="Send"]',
+        'form button[type="submit"]',
+    ],
     gemini: [
         'button.send-button',
         'button[aria-label="Send message"]',
@@ -94,7 +101,7 @@ export async function injectPrompt(
             // so Quill and other frameworks see real input they can't ignore
             await webContents.insertText(prompt);
         } else {
-            // Use execCommand for ChatGPT / Claude (works fine there)
+            // Use execCommand for Claude (works fine there)
             const insertScript = `
             (function () {
               const el = document.activeElement;
@@ -136,16 +143,39 @@ export async function injectPrompt(
             if (el) {
               el.dispatchEvent(new KeyboardEvent('keydown', {
                 key: 'Enter', code: 'Enter', keyCode: 13,
-                bubbles: true, cancelable: true
+                bubbles: true, cancelable: true, composed: true
               }));
               el.dispatchEvent(new KeyboardEvent('keypress', {
                 key: 'Enter', code: 'Enter', keyCode: 13,
-                bubbles: true, cancelable: true
+                bubbles: true, cancelable: true, composed: true
               }));
               el.dispatchEvent(new KeyboardEvent('keyup', {
                 key: 'Enter', code: 'Enter', keyCode: 13,
-                bubbles: true, cancelable: true
+                bubbles: true, cancelable: true, composed: true
               }));
+
+              // Fire beforeinput with insertParagraph — the native signal
+              // contenteditable editors (ProseMirror, Lexical) expect on Enter
+              if ((el).isContentEditable) {
+                el.dispatchEvent(new InputEvent('beforeinput', {
+                  inputType: 'insertParagraph',
+                  bubbles: true,
+                  cancelable: true,
+                  composed: true,
+                }));
+              }
+
+              // Give React/ProseMirror time to process, then retry submit button
+              await new Promise(r => setTimeout(r, 150));
+              for (const ss of submitSelectors) {
+                const btn = document.querySelector(ss);
+                if (btn) {
+                  btn.removeAttribute('disabled');
+                  btn.click();
+                  submitted = true;
+                  break;
+                }
+              }
             }
           }
 
