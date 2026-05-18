@@ -9,6 +9,7 @@ import {
   ZoomOut,
   Save,
   Search,
+  RotateCw,
   RotateCcw,
 } from 'lucide-react';
 
@@ -56,6 +57,7 @@ type Props = {
   onPageChange?:     (page: number) => void;
   onSearchToggle?:   () => void;
   onRotate?:         () => void;
+  onRotateCcw?:      () => void;
 };
 
 export const PDFToolbar: React.FC<Props> = ({
@@ -76,6 +78,7 @@ export const PDFToolbar: React.FC<Props> = ({
   onPageChange,
   onSearchToggle,
   onRotate,
+  onRotateCcw,
 }) => {
   const [colorOpen, setColorOpen]       = useState(false);
   const [editingPage, setEditingPage]   = useState(false);
@@ -353,8 +356,18 @@ export const PDFToolbar: React.FC<Props> = ({
           <button
             type="button"
             onClick={onRotate}
-            className="h-8 w-8 flex items-center justify-center rounded text-[#8a8a8a] hover:bg-[#2a2a2a] hover:text-[#d4d4d4] transition-colors ml-1"
-            title="Rotate PDF (Ctrl+Shift+R)"
+            className="h-8 w-8 flex items-center justify-center rounded text-[#8a8a8a] hover:bg-[#2a2a2a] hover:text-[#d4d4d4] transition-colors"
+            title="Rotate clockwise (Ctrl+Shift+R)"
+          >
+            <RotateCw size={16} />
+          </button>
+        )}
+        {onRotateCcw && (
+          <button
+            type="button"
+            onClick={onRotateCcw}
+            className="h-8 w-8 flex items-center justify-center rounded text-[#8a8a8a] hover:bg-[#2a2a2a] hover:text-[#d4d4d4] transition-colors"
+            title="Rotate counter-clockwise"
           >
             <RotateCcw size={16} />
           </button>

@@ -1882,6 +1882,10 @@ export const PDFViewer: React.FC<Props> = ({
     setRotation((r) => (r + 90) % 360);
   }, []);
 
+  const handleRotateCcw = useCallback(() => {
+    setRotation((r) => (r - 90 + 360) % 360);
+  }, []);
+
   /* ── Escape / keyboard shortcuts ─────────────────────────────────────────── */
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -2282,6 +2286,7 @@ export const PDFViewer: React.FC<Props> = ({
         onPageChange={scrollToPage}
         onSearchToggle={() => { setShowSearch((s) => !s); setTimeout(() => searchInputRef.current?.focus(), 50); }}
         onRotate={handleRotate}
+        onRotateCcw={handleRotateCcw}
       />
 
       {/* ── Toast notification ── */}
