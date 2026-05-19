@@ -939,7 +939,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({ vaultPath }) => {
               <div
                 key={f.filePath}
                 className="flex-1 min-h-0 overflow-hidden"
-                style={{ display: isActive ? undefined : 'none' }}
+                style={isActive ? undefined : { visibility: 'hidden', pointerEvents: 'none', height: 0, overflow: 'hidden', flex: '0 0 0', minHeight: 0 }}
               >
                 <PDFViewer
                   filePath={f.filePath}
@@ -958,7 +958,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({ vaultPath }) => {
               <div
                 key={f.filePath}
                 className="flex-1 min-h-0 overflow-hidden"
-                style={{ display: isActive ? undefined : 'none' }}
+                style={isActive ? undefined : { visibility: 'hidden', pointerEvents: 'none', height: 0, overflow: 'hidden', flex: '0 0 0', minHeight: 0 }}
               >
                 <NotesEditor
                   filePath={f.filePath}
@@ -974,7 +974,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({ vaultPath }) => {
               <div
                 key={f.filePath}
                 className="flex-1 min-h-0 overflow-hidden"
-                style={{ display: isActive ? undefined : 'none' }}
+                style={isActive ? undefined : { visibility: 'hidden', pointerEvents: 'none', height: 0, overflow: 'hidden', flex: '0 0 0', minHeight: 0 }}
               >
                 <ImageViewer filePath={f.filePath} name={f.name} />
               </div>
@@ -985,7 +985,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({ vaultPath }) => {
             <div
               key={f.filePath}
               className="flex-1 flex items-center justify-center"
-              style={{ display: isActive ? undefined : 'none' }}
+              style={isActive ? undefined : { visibility: 'hidden', pointerEvents: 'none', height: 0, overflow: 'hidden', flex: '0 0 0', minHeight: 0 }}
             >
               <p className="text-[#4e4e4e] text-sm select-none">
                 {f.name} — unsupported file type

@@ -53,8 +53,43 @@ let activeDragAnchorPage: number | null = null;
 const shouldRenderPersistedOverlay = (annotation: Annotation) =>
   annotation.type === "sticky" || annotation.type === "textbox";
 
-/* ─── PDF document cache ───────────────────────────────────────────────────── */
+/* ─── PDF document cache (bounded LRU, max 15) ──────────────────────────────── */
+const MAX_PDF_CACHE = 15;
 const pdfCache = new Map<string, PDFDocumentProxy>();
+
+function destroyPdfDoc(doc: PDFDocumentProxy | undefined): void {
+  if (!doc) return;
+  try { doc.destroy(); } catch { /* ignore */ }
+}
+
+function getCachedPdf(key: string): PDFDocumentProxy | undefined {
+  const val = pdfCache.get(key);
+  if (val !== undefined) {
+    // LRU promotion: delete & re-insert so it moves to end (most recently used)
+    pdfCache.delete(key);
+    pdfCache.set(key, val);
+  }
+  return val;
+}
+
+function setCachedPdf(key: string, doc: PDFDocumentProxy): void {
+  if (pdfCache.has(key)) {
+    pdfCache.delete(key);
+  } else if (pdfCache.size >= MAX_PDF_CACHE) {
+    const oldest = pdfCache.keys().next().value;
+    if (oldest !== undefined) {
+      destroyPdfDoc(pdfCache.get(oldest));
+      pdfCache.delete(oldest);
+    }
+  }
+  pdfCache.set(key, doc);
+}
+
+function deleteCachedPdf(key: string): void {
+  const doc = pdfCache.get(key);
+  pdfCache.delete(key);
+  destroyPdfDoc(doc);
+}
 
 // Evict cache entries when files are deleted (e.g. during note → PDF re-export)
 // so reopening the same path reads the fresh file from disk.
@@ -63,7 +98,7 @@ if (typeof window !== 'undefined' && window.electronAPI?.onFileDeleted) {
     const norm = deletedPath.replace(/\\/g, '/').toLowerCase();
     for (const [key] of pdfCache) {
       if (key.replace(/\\/g, '/').toLowerCase() === norm) {
-        pdfCache.delete(key);
+        deleteCachedPdf(key);
       }
     }
   });
@@ -155,6 +190,10 @@ const PDFPage = React.memo(function PDFPage({
     dblclick: null,
     div: null,
   }).current;
+
+  /* Exponential backoff retry counter for blank canvas detection.
+   * Reset to 0 on each successful render; increments up to 5 retries. */
+  const blankRetryCountRef = useRef(0);
 
   /* Visibility tracker — triggers re-render when page wrapper becomes visible
      after being hidden (e.g. tab switch, GPU bitmap discard). */
@@ -249,6 +288,16 @@ const PDFPage = React.memo(function PDFPage({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let renderTask: any = null;
 
+    // Detect GPU context loss (e.g. GPU process crash, memory pressure) and
+    // schedule a full repaint so the page doesn't stay blank.
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      if (!cancelled) {
+        setTimeout(() => setVisibilityTick((t) => t + 1), 100);
+      }
+    };
+    canvas.addEventListener('contextlost', onContextLost);
+
     const doRender = async () => {
       const page = await pdf.getPage(pageNum);
       if (cancelled) {
@@ -278,7 +327,7 @@ const PDFPage = React.memo(function PDFPage({
       const offscreen = document.createElement("canvas");
       offscreen.width = Math.floor(canvasViewport.width);
       offscreen.height = Math.floor(canvasViewport.height);
-      const offCtx = offscreen.getContext("2d");
+      const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
       if (!offCtx || cancelled) {
         page.cleanup();
         return;
@@ -313,7 +362,7 @@ const PDFPage = React.memo(function PDFPage({
       canvas.style.transform = "";
       canvas.style.transformOrigin = "";
 
-      const ctx = canvas.getContext("2d");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
       if (!ctx || cancelled) {
         page.cleanup();
         return;
@@ -321,12 +370,18 @@ const PDFPage = React.memo(function PDFPage({
       ctx.drawImage(offscreen, 0, 0);
 
       // Verify canvas has actual pixel data — GPU may have discarded the bitmap
-      // while the tab was hidden.  If the canvas is blank, schedule a retry.
+      // while the tab was hidden.  Retry with exponential backoff (up to 5
+      // attempts) so transient GPU memory pressure doesn't leave a blank page.
       try {
         const pixel = ctx.getImageData(0, 0, 1, 1);
-        if (pixel.data[3] === 0 && visibilityTick > 0) {
-          // Canvas appears blank (fully transparent) after a visibility transition
-          setVisibilityTick((t) => t + 1);
+        if (pixel.data[3] === 0) {
+          blankRetryCountRef.current++;
+          if (blankRetryCountRef.current <= 5) {
+            const delay = 200 * Math.pow(2, blankRetryCountRef.current - 1);
+            setTimeout(() => setVisibilityTick((t) => t + 1), delay);
+          }
+        } else {
+          blankRetryCountRef.current = 0;
         }
       } catch {
         // getImageData may throw if canvas is tainted — ignore
@@ -785,6 +840,10 @@ const PDFPage = React.memo(function PDFPage({
 
     return () => {
       cancelled = true;
+      // Remove GPU context lost listener
+      try {
+        canvas.removeEventListener('contextlost', onContextLost);
+      } catch { /* ignore */ }
       // Cancel the in-flight pdf.js render task so it doesn't write to
       // the canvas after this component unmounts or re-renders
       try {
@@ -983,6 +1042,10 @@ export const PDFViewer: React.FC<Props> = ({
   /** Tracks the last applied initialPage + scrollNonce so the effect doesn't
    *  re-scroll when only pageMeta changes (e.g. after a tab switch). */
   const appliedInitialScrollRef = useRef<string | null>(null);
+  /** Tracks previous container dimensions for ResizeObserver hidden→visible
+   *  transition detection.  Using a ref (instead of a closure variable) avoids
+   *  desync when the ResizeObserver effect re-runs. */
+  const prevContainerSizeRef = useRef({ w: 0, h: 0 });
 
   /* ── Toast state for "Note saved" notification ───────────────────────────── */
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -1058,11 +1121,11 @@ export const PDFViewer: React.FC<Props> = ({
 
     (async () => {
       // Check cache first
-      let doc = pdfCache.get(filePath);
+      let doc = getCachedPdf(filePath);
       if (!doc) {
         const data = await window.electronAPI.readFile(filePath);
         doc = await pdfjsLib.getDocument({ data }).promise;
-        pdfCache.set(filePath, doc);
+        setCachedPdf(filePath, doc);
       }
 
       const n = doc.numPages;
@@ -1175,6 +1238,18 @@ export const PDFViewer: React.FC<Props> = ({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || !isActive || loading || !pageMeta) return;
+    // If the container hasn't laid out yet (clientHeight is 0), wait for
+    // the ResizeObserver to fire instead of rendering into a zero-height
+    // container where pages would have NaN dimensions.
+    if (el.clientHeight === 0) {
+      const retry = () => {
+        if (scrollRef.current?.clientHeight && scrollRef.current.clientHeight > 0) {
+          setRenderNonce((n) => n + 1);
+        }
+      };
+      requestAnimationFrame(() => requestAnimationFrame(retry));
+      return;
+    }
     // If the ref says active but prevActiveRef is still false, the effect
     // hasn't run yet for this activation — bump renderNonce now.
     if (prevActiveInRenderRef.current && !prevActiveRef.current) {
@@ -1282,7 +1357,7 @@ export const PDFViewer: React.FC<Props> = ({
     const unsub = window.electronAPI.onAnnotationsSaved((savedPath) => {
       const normalizedSaved = savedPath.replace(/\\/g, "/").toLowerCase();
       if (normalizedSaved === normalizedLocal) {
-        pdfCache.delete(filePath);
+        deleteCachedPdf(filePath);
         loadAnnotations();
         setPdfLoadNonce((n) => n + 1);
       }
@@ -1296,7 +1371,7 @@ export const PDFViewer: React.FC<Props> = ({
     const unsub = window.electronAPI.onPdfFileChanged((changedPath) => {
       const normalizedChanged = changedPath.replace(/\\/g, "/").toLowerCase();
       if (normalizedChanged !== normalizedLocal) return;
-      pdfCache.delete(filePath);
+      deleteCachedPdf(filePath);
       setPdfLoadNonce((n) => n + 1);
       loadAnnotations();
     });
@@ -1543,7 +1618,7 @@ export const PDFViewer: React.FC<Props> = ({
       }
 
       // Invalidate cache since file changed
-      pdfCache.delete(filePath);
+      deleteCachedPdf(filePath);
       try {
         await window.electronAPI.writeFile(filePath, new Uint8Array(savedBytes));
       } catch (writeErr) {
@@ -1870,7 +1945,7 @@ export const PDFViewer: React.FC<Props> = ({
       pendingRestoreScrollRef.current = scrollRef.current.scrollTop;
     }
     if (opts?.forceDiskRead) {
-      pdfCache.delete(filePath);
+      deleteCachedPdf(filePath);
       setAnnotations([]);
       setPendingAnnotations([]);
       setDeletedAnnotationIds(new Set());
@@ -2127,14 +2202,13 @@ export const PDFViewer: React.FC<Props> = ({
     const el = scrollRef.current;
     if (!el || !pdf || loading) return;
 
-    let prevW = el.clientWidth;
-    let prevH = el.clientHeight;
-
     const ro = new ResizeObserver(() => {
+      const prev = prevContainerSizeRef.current;
       const w = el.clientWidth;
       const h = el.clientHeight;
-      const wasHidden = prevW === 0 || prevH === 0;
+      const wasHidden = prev.w === 0 || prev.h === 0;
       const nowVisible = w > 0 && h > 0;
+      prevContainerSizeRef.current = { w, h };
 
       if (wasHidden && nowVisible) {
         // Recompute the fit-scale with the real container width in case the
@@ -2159,9 +2233,6 @@ export const PDFViewer: React.FC<Props> = ({
           });
         })().catch(console.error);
       }
-
-      prevW = w;
-      prevH = h;
     });
 
     ro.observe(el);
