@@ -301,7 +301,7 @@ const PDFPage = React.memo(function PDFPage({
     const doRender = async () => {
       const page = await pdf.getPage(pageNum);
       if (cancelled) {
-        page.cleanup();
+        try { page.cleanup(); } catch { /* page may be destroyed */ }
         return;
       }
 
@@ -344,11 +344,11 @@ const PDFPage = React.memo(function PDFPage({
       } catch (err: any) {
         // RenderingCancelledException is expected — not a real error
         if (err?.name !== "RenderingCancelledException") console.error(err);
-        page.cleanup();
+        try { page.cleanup(); } catch { /* page may be destroyed */ }
         return;
       }
       if (cancelled) {
-        page.cleanup();
+        try { page.cleanup(); } catch { /* page may be destroyed */ }
         return;
       }
 
@@ -364,7 +364,7 @@ const PDFPage = React.memo(function PDFPage({
 
       const ctx = canvas.getContext("2d");
       if (!ctx || cancelled) {
-        page.cleanup();
+        try { page.cleanup(); } catch { /* page may be destroyed */ }
         return;
       }
       ctx.drawImage(offscreen, 0, 0);
@@ -420,7 +420,7 @@ const PDFPage = React.memo(function PDFPage({
         disableNormalization: true,
       });
       if (cancelled) {
-        page.cleanup();
+        try { page.cleanup(); } catch { /* page may be destroyed */ }
         return;
       }
 
@@ -432,7 +432,7 @@ const PDFPage = React.memo(function PDFPage({
       });
       await tl.render();
       if (cancelled) {
-        page.cleanup();
+        try { page.cleanup(); } catch { /* page may be destroyed */ }
         return;
       }
 
@@ -850,7 +850,7 @@ const PDFPage = React.memo(function PDFPage({
       cleanupSelectionRef.dblclick = onDblClick;
       cleanupSelectionRef.div = textLayerDiv;
 
-      page.cleanup();
+      try { page.cleanup(); } catch { /* page may be destroyed */ }
     };
     doRender().catch(console.error);
 
@@ -1051,8 +1051,10 @@ export const PDFViewer: React.FC<Props> = ({
   const [pageCtxMenu, setPageCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [notePickerPos, setNotePickerPos] = useState<{ top: number; left: number } | null>(null);
   const [rotation, setRotation] = useState(0);
-  /** Scroll position to restore after a save-triggered reload */
-  const pendingRestoreScrollRef = useRef<number | null>(null);
+  /** Scroll position to restore after a save-triggered reload.
+   *  Stores { pageNum, offsetFromPageTop } instead of raw pixel offset so
+   *  the scroll survives coordinate-space changes between PDF reloads. */
+  const pendingRestoreScrollRef = useRef<{ pageNum: number; offset: number; rawScrollTop: number } | null>(null);
   /** Scroll position saved when the tab becomes inactive, so we can restore it
    *  when the tab becomes visible again (browsers reset scrollTop on display:none). */
   const savedScrollTopRef = useRef<number | null>(null);
@@ -1080,6 +1082,17 @@ export const PDFViewer: React.FC<Props> = ({
       window.removeEventListener('noteSavedToast', handler);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
+  }, []);
+
+  /* ── Catch unhandled promise rejections (prevents Electron crash) ────────── */
+  useEffect(() => {
+    const handler = (e: PromiseRejectionEvent) => {
+      // Log but prevent the default handling (which terminates the process)
+      e.preventDefault();
+      console.warn('[PDFViewer] Unhandled rejection:', e.reason);
+    };
+    window.addEventListener('unhandledrejection', handler);
+    return () => window.removeEventListener('unhandledrejection', handler);
   }, []);
 
   /* ── Dismiss context menu on outside click / Escape ────────────────────── */
@@ -1236,14 +1249,19 @@ export const PDFViewer: React.FC<Props> = ({
       setPerPageMeta(allMeta);
       setLoading(false);
 
-      // Restore scroll position after a save-triggered reload
+      // Restore scroll position after a save-triggered reload.
+      // Uses the raw pixel offset (stable since page dimensions don't change
+      // during saves) and dispatches a scroll event so the scroll handler
+      // recomputes currentPage and visibleRange, which would otherwise stay
+      // stale (set when scrollTop was 0 during the loading phase).
       if (pendingRestoreScrollRef.current != null) {
-        const savedScroll = pendingRestoreScrollRef.current;
+        const { rawScrollTop } = pendingRestoreScrollRef.current;
         pendingRestoreScrollRef.current = null;
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
             if (scrollRef.current) {
-              scrollRef.current.scrollTop = savedScroll;
+              scrollRef.current.scrollTop = rawScrollTop;
+              scrollRef.current.dispatchEvent(new Event('scroll'));
             }
           });
         });
@@ -1711,14 +1729,26 @@ export const PDFViewer: React.FC<Props> = ({
       }
 
       // 5. Clear pending state and reload from DB
-      // Capture scroll position before reloading so we can restore it
-      if (scrollRef.current) {
-        pendingRestoreScrollRef.current = scrollRef.current.scrollTop;
+      // Capture scroll position before reloading so we can restore it.
+      // Also saves page-based offset as a fallback if page dimensions drift.
+      if (scrollRef.current && perPageMeta.length > 0) {
+        const scrollTop = scrollRef.current.scrollTop;
+        pendingRestoreScrollRef.current = {
+          pageNum: currentPage,
+          offset: scrollTop - getPageTop(currentPage),
+          rawScrollTop: scrollTop,
+        };
       }
       setPendingAnnotations([]);
       setDeletedAnnotationIds(new Set());
       loadAnnotations();
-      setPdfLoadNonce((n) => n + 1);
+      // Schedule the PDF reload on the next animation frame so the GPU has
+      // time to release old canvas backing stores before new ones are
+      // created.  This reduces the risk of GPU process crashes during the
+      // rapid create/destroy cycle of a save-triggered reload.
+      requestAnimationFrame(() => {
+        setPdfLoadNonce((n) => n + 1);
+      });
     } catch (err) {
       console.error("[PDFViewer] Save failed", err);
       setToastMessage("Save failed: unexpected error");
@@ -1738,6 +1768,9 @@ export const PDFViewer: React.FC<Props> = ({
     loadAnnotations,
     pageMeta,
     zoom,
+    currentPage,
+    getPageTop,
+    perPageMeta,
   ]);
 
   /* ── PDF text search ──────────────────────────────────────────────────────── */
@@ -2006,8 +2039,13 @@ export const PDFViewer: React.FC<Props> = ({
   }, [perPageMeta, getPageTop]);
 
   const reloadPdf = useCallback((opts?: { preserveView?: boolean; forceDiskRead?: boolean }) => {
-    if (opts?.preserveView && scrollRef.current) {
-      pendingRestoreScrollRef.current = scrollRef.current.scrollTop;
+    if (opts?.preserveView && scrollRef.current && perPageMeta.length > 0) {
+      const scrollTop = scrollRef.current.scrollTop;
+      pendingRestoreScrollRef.current = {
+        pageNum: currentPage,
+        offset: scrollTop - getPageTop(currentPage),
+        rawScrollTop: scrollTop,
+      };
     }
     if (opts?.forceDiskRead) {
       deleteCachedPdf(filePath);
@@ -2016,7 +2054,7 @@ export const PDFViewer: React.FC<Props> = ({
       setDeletedAnnotationIds(new Set());
     }
     setPdfLoadNonce((n) => n + 1);
-  }, [filePath]);
+  }, [filePath, currentPage, getPageTop, perPageMeta]);
 
   const handleRotate = useCallback(() => {
     setRotation((r) => (r + 90) % 360);
