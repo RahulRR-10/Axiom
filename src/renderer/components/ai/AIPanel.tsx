@@ -57,9 +57,11 @@ type AIPanelProps = {
 // ── Component ────────────────────────────────────────────────────────────────
 
 export const AIPanel: React.FC<AIPanelProps> = ({ vaultPath, onSourcesUpdate }) => {
-  const [tabs, setTabs] = useState<TabInstance[]>(() =>
-    AI_SERVICES.map((s) => ({ instanceId: nextInstanceId(s.id), serviceId: s.id })),
-  );
+  const [tabs, setTabs] = useState<TabInstance[]>(() => {
+    const saved = localStorage.getItem('ai-last-active-service');
+    const serviceId = saved && AI_SERVICES.some((s) => s.id === saved) ? saved : 'chatgpt';
+    return [{ instanceId: nextInstanceId(serviceId), serviceId }];
+  });
   const [activeTabId, setActiveTabId] = useState<string>(
     () => tabs[0].instanceId,
   );
@@ -105,6 +107,14 @@ export const AIPanel: React.FC<AIPanelProps> = ({ vaultPath, onSourcesUpdate }) 
       return next;
     });
   }, []);
+
+  // ── Persist last active AI service ───────────────────────────────────────────
+  useEffect(() => {
+    const tab = tabs.find((t) => t.instanceId === activeTabId);
+    if (tab) {
+      localStorage.setItem('ai-last-active-service', tab.serviceId);
+    }
+  }, [activeTabId, tabs]);
 
   // Fetch the preload path once on mount
   useEffect(() => {
