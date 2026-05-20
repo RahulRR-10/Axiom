@@ -327,7 +327,7 @@ const PDFPage = React.memo(function PDFPage({
       const offscreen = document.createElement("canvas");
       offscreen.width = Math.floor(canvasViewport.width);
       offscreen.height = Math.floor(canvasViewport.height);
-      const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
+      const offCtx = offscreen.getContext("2d");
       if (!offCtx || cancelled) {
         page.cleanup();
         return;
@@ -362,7 +362,7 @@ const PDFPage = React.memo(function PDFPage({
       canvas.style.transform = "";
       canvas.style.transformOrigin = "";
 
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const ctx = canvas.getContext("2d");
       if (!ctx || cancelled) {
         page.cleanup();
         return;
@@ -373,8 +373,24 @@ const PDFPage = React.memo(function PDFPage({
       // while the tab was hidden.  Retry with exponential backoff (up to 5
       // attempts) so transient GPU memory pressure doesn't leave a blank page.
       try {
-        const pixel = ctx.getImageData(0, 0, 1, 1);
-        if (pixel.data[3] === 0) {
+        const cw = canvas.width;
+        const ch = canvas.height;
+        // Sample 5 points: center + 4 quadrants
+        const samplePoints: [number, number][] = [
+          [Math.floor(cw / 2), Math.floor(ch / 2)],
+          [Math.floor(cw / 4), Math.floor(ch / 4)],
+          [Math.floor(3 * cw / 4), Math.floor(ch / 4)],
+          [Math.floor(cw / 4), Math.floor(3 * ch / 4)],
+          [Math.floor(3 * cw / 4), Math.floor(3 * ch / 4)],
+        ];
+        let allTransparent = true;
+        for (const [px, py] of samplePoints) {
+          if (px >= 0 && py >= 0 && px < cw && py < ch) {
+            const pixel = ctx.getImageData(px, py, 1, 1);
+            if (pixel.data[3] !== 0) { allTransparent = false; break; }
+          }
+        }
+        if (allTransparent) {
           blankRetryCountRef.current++;
           if (blankRetryCountRef.current <= 5) {
             const delay = 200 * Math.pow(2, blankRetryCountRef.current - 1);
@@ -1011,7 +1027,8 @@ export const PDFViewer: React.FC<Props> = ({
 
   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
-  const [pageMeta, setPageMeta] = useState<PageMeta | null>(null); // uniform page size
+  const [pageMeta, setPageMeta] = useState<PageMeta | null>(null); // page-1 size (base scale)
+  const [perPageMeta, setPerPageMeta] = useState<PageMeta[]>([]); // per-page sizes
   const [currentPage, setCurrentPage] = useState(1);
   const [zoom, setZoom] = useState(1.0);
   const [activeTool, setActiveTool] = useState<PDFTool>("none");
@@ -1105,14 +1122,60 @@ export const PDFViewer: React.FC<Props> = ({
   const annotationsRef = useRef<Annotation[]>([]);
   useEffect(() => { annotationsRef.current = annotations; }, [annotations]);
 
-  /* ── Load PDF (fast — only reads page 1 for sizing) ──────────────────────── */
+
+  /* ── Per-page cumulative offsets for accurate scroll math ─────────────────── */
+  const cumulativeOffsets = useMemo(() => {
+    if (perPageMeta.length === 0) return [];
+    const isSwapped = rotation === 90 || rotation === 270;
+    const offsets: number[] = [0];
+    for (let i = 0; i < perPageMeta.length; i++) {
+      const h = Math.floor((isSwapped ? perPageMeta[i].width : perPageMeta[i].height) * zoom);
+      offsets.push(offsets[i] + h + PAGE_GAP);
+    }
+    return offsets;
+  }, [perPageMeta, zoom, rotation]);
+
+  /** Get Y offset of the top of page N (1-indexed) */
+  const getPageTop = useCallback((pageNum: number): number => {
+    if (cumulativeOffsets.length === 0) return 0;
+    const idx = Math.max(0, Math.min(pageNum - 1, cumulativeOffsets.length - 2));
+    return cumulativeOffsets[idx] ?? 0;
+  }, [cumulativeOffsets]);
+
+  /** Get page number (1-indexed) at a given scroll offset */
+  const getPageAtOffset = useCallback((offset: number): number => {
+    if (cumulativeOffsets.length < 2) return 1;
+    let lo = 0, hi = cumulativeOffsets.length - 2;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (cumulativeOffsets[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return Math.max(1, Math.min(numPages, lo + 1));
+  }, [cumulativeOffsets, numPages]);
+
+  /** Get CSS width/height for a specific page (1-indexed) */
+  const getPageCssSize = useCallback((pageNum: number): { w: number; h: number } => {
+    if (perPageMeta.length === 0) return { w: 0, h: 0 };
+    const idx = Math.min(pageNum - 1, perPageMeta.length - 1);
+    const meta = perPageMeta[idx];
+    const isSwapped = rotation === 90 || rotation === 270;
+    return {
+      w: Math.floor((isSwapped ? meta.height : meta.width) * zoom),
+      h: Math.floor((isSwapped ? meta.width : meta.height) * zoom),
+    };
+  }, [perPageMeta, zoom, rotation]);
+
+  /* ── Load PDF ──────────────────────── */
   useEffect(() => {
     if (!filePath) return;
+    let cancelled = false;
     setLoading(true);
     setError(null);
     setPdf(null);
     setNumPages(0);
     setPageMeta(null);
+    setPerPageMeta([]);
     // Only reset currentPage when not restoring scroll after save
     if (pendingRestoreScrollRef.current == null) {
       setCurrentPage(1);
@@ -1124,59 +1187,74 @@ export const PDFViewer: React.FC<Props> = ({
       let doc = getCachedPdf(filePath);
       if (!doc) {
         const data = await window.electronAPI.readFile(filePath);
+        if (cancelled) return;
         doc = await pdfjsLib.getDocument({ data }).promise;
+        if (cancelled) return;
         setCachedPdf(filePath, doc);
       }
 
       const n = doc.numPages;
+      if (n === 0 || cancelled) return;
       setNumPages(n);
       setPdf(doc);
 
-      // Use page 1 dimensions for all pages (fast — avoids N sequential getPage calls)
+      // Use page 1 for base scale (fit-to-width)
       const page1 = await doc.getPage(1);
+      if (cancelled) return;
       const vp1 = page1.getViewport({ scale: 1 });
       const containerW = scrollRef.current?.clientWidth || 800;
       const baseScale = (containerW - 32) / vp1.width;
       baseScaleRef.current = baseScale;
 
       const vp = page1.getViewport({ scale: baseScale });
-      setPageMeta({
+      const page1Meta: PageMeta = {
         width: Math.floor(vp.width),
         height: Math.floor(vp.height),
-      });
+      };
+      setPageMeta(page1Meta);
+
+      // Fetch actual dimensions for every page (reads only page metadata, fast).
+      // Falls back to page-1 dimensions if any page fails (e.g. doc destroyed).
+      const allMeta: PageMeta[] = [];
+      try {
+        for (let i = 1; i <= n; i++) {
+          if (cancelled) return;
+          const page = await doc.getPage(i);
+          const pvp = page.getViewport({ scale: baseScale });
+          allMeta.push({
+            width: Math.floor(pvp.width),
+            height: Math.floor(pvp.height),
+          });
+        }
+      } catch {
+        // If per-page fetch fails, fill remaining pages with page-1 dims
+        while (allMeta.length < n) {
+          allMeta.push({ ...page1Meta });
+        }
+      }
+      if (cancelled) return;
+      setPerPageMeta(allMeta);
       setLoading(false);
 
       // Restore scroll position after a save-triggered reload
       if (pendingRestoreScrollRef.current != null) {
         const savedScroll = pendingRestoreScrollRef.current;
         pendingRestoreScrollRef.current = null;
-        // Use double-rAF to ensure the DOM has fully laid out the page list
-        // before restoring scroll. A single rAF sometimes fires before layout
-        // is complete, causing the scroll to not stick.
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
             if (scrollRef.current) {
               scrollRef.current.scrollTop = savedScroll;
-              // Immediately recompute visible range so the virtualization
-              // doesn't flash the wrong pages before the scroll event fires.
-              const viewportH = scrollRef.current.clientHeight;
-              const pageH = Math.floor(vp.height) + PAGE_GAP;
-              if (pageH > 0 && viewportH > 0) {
-                const firstVisible = Math.max(1, Math.floor((savedScroll - BUFFER_PX) / pageH) + 1);
-                const lastVisible = Math.min(n, Math.ceil((savedScroll + viewportH + BUFFER_PX) / pageH));
-                setVisibleRange([firstVisible, lastVisible]);
-                const centerY = savedScroll + viewportH / 2;
-                setCurrentPage(Math.max(1, Math.min(n, Math.ceil(centerY / pageH))));
-              }
             }
           });
         });
       }
     })().catch((err) => {
+      if (cancelled) return;
       console.error("[PDFViewer] load error", err);
       setError(String(err));
       setLoading(false);
     });
+    return () => { cancelled = true; };
   }, [filePath, pdfLoadNonce]);
 
   /* ── Restore scroll position + repaint when tab becomes active again ─────── */
@@ -1206,20 +1284,12 @@ export const PDFViewer: React.FC<Props> = ({
           }
           const scrollTop = scrollRef.current.scrollTop;
           const viewportH = scrollRef.current.clientHeight;
-      const pageH = Math.floor((rotation % 180 === 0 ? pageMeta.height : pageMeta.width) * zoom) + PAGE_GAP;
-          if (pageH > 0 && viewportH > 0) {
-            const firstVisible = Math.max(
-              1,
-              Math.floor((scrollTop - BUFFER_PX) / pageH) + 1,
-            );
-            const lastVisible = Math.min(
-              numPages,
-              Math.ceil((scrollTop + viewportH + BUFFER_PX) / pageH),
-            );
+      if (cumulativeOffsets.length > 1 && viewportH > 0) {
+            const firstVisible = getPageAtOffset(Math.max(0, scrollTop - BUFFER_PX));
+            const lastVisible = Math.min(numPages, getPageAtOffset(scrollTop + viewportH + BUFFER_PX));
             setVisibleRange([firstVisible, lastVisible]);
-            // Update currentPage to match restored scroll position
             const centerY = scrollTop + viewportH / 2;
-            setCurrentPage(Math.max(1, Math.min(numPages, Math.ceil(centerY / pageH))));
+            setCurrentPage(getPageAtOffset(centerY));
           }
           // Canvas backing stores may have been discarded by the GPU while hidden.
           // Bump renderNonce so every visible PDFPage re-paints its canvas.
@@ -1227,7 +1297,7 @@ export const PDFViewer: React.FC<Props> = ({
         });
       }
     }
-  }, [isActive, pageMeta, loading, zoom, numPages]);
+  }, [isActive, pageMeta, loading, zoom, numPages, cumulativeOffsets, getPageAtOffset]);
 
   /* ── Guard against stale tab activation (React batching edge case) ─────────
      React may batch multiple state updates so the effect above sees
@@ -1313,7 +1383,7 @@ export const PDFViewer: React.FC<Props> = ({
 
   /* ── Scroll to initialPage after load ───────────────────────────────────── */
   useEffect(() => {
-    if (!initialPage || !pageMeta || !scrollRef.current || loading) return;
+    if (!initialPage || perPageMeta.length === 0 || !scrollRef.current || loading) return;
     // Only scroll when initialPage or scrollNonce actually changed, not when
     // pageMeta is recalculated (e.g. ResizeObserver on tab switch).
     const key = `${initialPage}-${scrollNonce ?? 0}`;
@@ -1321,21 +1391,18 @@ export const PDFViewer: React.FC<Props> = ({
     appliedInitialScrollRef.current = key;
 
     const el = scrollRef.current;
-    // Use the same floored page height as computeRange() so scroll position
-    // and visible-range boundaries are always in sync.
-    const pageH = Math.floor(pageMeta.height * zoom) + PAGE_GAP;
-    const target = (initialPage - 1) * pageH;
+    const target = getPageTop(initialPage);
     el.scrollTop = target;
 
     // Update visibleRange now — setting scrollTop fires the scroll event
     // asynchronously, so without this the first render after a jump still
     // shows the old range and the target page renders as a blank placeholder.
     const viewportH = el.clientHeight || 600;
-    const firstVisible = Math.max(1, Math.floor((target - BUFFER_PX) / pageH) + 1);
-    const lastVisible = Math.min(numPages, Math.ceil((target + viewportH + BUFFER_PX) / pageH));
+    const firstVisible = getPageAtOffset(Math.max(0, target - BUFFER_PX));
+    const lastVisible = Math.min(numPages, getPageAtOffset(target + viewportH + BUFFER_PX));
     setVisibleRange([firstVisible, lastVisible]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialPage, scrollNonce, pageMeta, loading]);
+  }, [initialPage, scrollNonce, perPageMeta, loading, getPageTop, getPageAtOffset, numPages]);
 
   /* ── Annotations ─────────────────────────────────────────────────────────── */
   const loadAnnotations = useCallback(() => {
@@ -1740,18 +1807,17 @@ export const PDFViewer: React.FC<Props> = ({
   // We track lastScrolledMatchRef so we only scroll on actual navigation,
   // not when visibleRange or renderNonce change (which would lock scrolling).
   useEffect(() => {
-    if (searchMatches.length === 0 || !scrollRef.current || !pageMeta) return;
+    if (searchMatches.length === 0 || !scrollRef.current || perPageMeta.length === 0) return;
     if (lastScrolledMatchRef.current === currentMatchIdx) return;
     lastScrolledMatchRef.current = currentMatchIdx;
     const match = searchMatches[currentMatchIdx];
     if (!match) return;
     const el = scrollRef.current;
-    const pageH = Math.floor(pageMeta.height * zoom) + PAGE_GAP;
-    const target = (match.page - 1) * pageH;
+    const target = getPageTop(match.page);
     // Scroll to top-of-page so the text layer is guaranteed to render;
     // applySearchHighlights will then refine to the exact match position.
     el.scrollTop = target;
-  }, [currentMatchIdx, searchMatches, pageMeta, zoom]);
+  }, [currentMatchIdx, searchMatches, perPageMeta, getPageTop]);
 
   // Apply CSS Custom Highlight API to visible text layers
   const applySearchHighlights = useCallback(() => {
@@ -1934,11 +2000,10 @@ export const PDFViewer: React.FC<Props> = ({
   }, []);
 
   const scrollToPage = useCallback((page: number) => {
-    if (!scrollRef.current || !pageMeta) return;
-    const pageH = Math.floor(pageMeta.height * zoom) + PAGE_GAP;
-    const target = (page - 1) * pageH;
+    if (!scrollRef.current || perPageMeta.length === 0) return;
+    const target = getPageTop(page);
     scrollRef.current.scrollTop = target;
-  }, [pageMeta, zoom]);
+  }, [perPageMeta, getPageTop]);
 
   const reloadPdf = useCallback((opts?: { preserveView?: boolean; forceDiskRead?: boolean }) => {
     if (opts?.preserveView && scrollRef.current) {
@@ -2121,24 +2186,20 @@ export const PDFViewer: React.FC<Props> = ({
     const scrollTop = el.scrollTop * ratio;
     el.scrollTop = scrollTop;
 
-    // Update visible range in the same synchronous flush so pageList renders
-    // correctly on the first paint — no intermediate wrong-range frame.
-    const pageH = Math.floor(pageMeta.height * zoom) + PAGE_GAP;
+    // Update visible range in the same synchronous flush
     const viewportH = el.clientHeight;
-    let firstVisible = Math.max(
-      1,
-      Math.floor((scrollTop - BUFFER_PX) / pageH) + 1,
-    );
+    if (cumulativeOffsets.length < 2 || viewportH <= 0) return;
+    let firstVisible = getPageAtOffset(Math.max(0, scrollTop - BUFFER_PX));
     const lastVisible = Math.min(
       numPages,
-      Math.ceil((scrollTop + viewportH + BUFFER_PX) / pageH),
+      getPageAtOffset(scrollTop + viewportH + BUFFER_PX),
     );
     // Keep the drag-anchor page mounted so its DOM nodes stay alive
     if (activeDragAnchorPage != null) {
       firstVisible = Math.min(firstVisible, activeDragAnchorPage);
     }
     setVisibleRange([firstVisible, lastVisible]);
-  }, [zoom, pageMeta, numPages]);
+  }, [zoom, pageMeta, numPages, cumulativeOffsets, getPageAtOffset]);
 
   /* ── Scroll-based virtualization + page tracking ──────────────────────────── */
   useEffect(() => {
@@ -2148,30 +2209,20 @@ export const PDFViewer: React.FC<Props> = ({
     const computeRange = () => {
       const scrollTop = el.scrollTop;
       const viewportH = el.clientHeight;
-      const pageH = Math.floor((rotation % 180 === 0 ? pageMeta.height : pageMeta.width) * zoom) + PAGE_GAP;
-      // Skip when hidden (display:none) — viewportH is 0 and we'd compute
-      // a bogus range that replaces real pages with blank placeholders.
-      if (pageH <= 0 || viewportH <= 0) return;
+      // Skip when hidden (display:none) or no page data yet
+      if (viewportH <= 0 || cumulativeOffsets.length < 2) return;
 
-      // Continuously save scroll position so we can restore it when the tab
-      // becomes active again after being hidden (display:none resets scrollTop).
+      // Continuously save scroll position
       savedScrollTopRef.current = scrollTop;
 
       // Current page = which page is at the center of the viewport
       const centerY = scrollTop + viewportH / 2;
-      const centerPage = Math.max(
-        1,
-        Math.min(numPages, Math.ceil(centerY / pageH)),
-      );
-      setCurrentPage(centerPage);
+      setCurrentPage(getPageAtOffset(centerY));
 
-      let firstVisible = Math.max(
-        1,
-        Math.floor((scrollTop - BUFFER_PX) / pageH) + 1,
-      );
+      let firstVisible = getPageAtOffset(Math.max(0, scrollTop - BUFFER_PX));
       let lastVisible = Math.min(
         numPages,
-        Math.ceil((scrollTop + viewportH + BUFFER_PX) / pageH),
+        getPageAtOffset(scrollTop + viewportH + BUFFER_PX),
       );
       // Keep the drag-anchor page mounted so its DOM nodes stay alive
       if (activeDragAnchorPage != null) {
@@ -2184,16 +2235,15 @@ export const PDFViewer: React.FC<Props> = ({
     computeRange();
     el.addEventListener("scroll", computeRange, { passive: true });
     return () => el.removeEventListener("scroll", computeRange);
-  }, [pageMeta, zoom, numPages, rotation]);
+  }, [cumulativeOffsets, numPages, getPageAtOffset]);
 
   /* ── Scroll to current page when rotation changes ─────────────────────────── */
   const rotationRef = useRef(rotation);
   useEffect(() => {
     if (rotation === rotationRef.current) return;
     rotationRef.current = rotation;
-    if (scrollRef.current && pageMeta) {
-      const pageH = Math.floor((rotation % 180 === 0 ? pageMeta.height : pageMeta.width) * zoom) + PAGE_GAP;
-      scrollRef.current.scrollTop = (currentPage - 1) * pageH;
+    if (scrollRef.current && perPageMeta.length > 0) {
+      scrollRef.current.scrollTop = getPageTop(currentPage);
     }
   }, [rotation, currentPage, zoom, pageMeta]);
 
@@ -2223,6 +2273,15 @@ export const PDFViewer: React.FC<Props> = ({
             width: Math.floor(vp.width),
             height: Math.floor(vp.height),
           });
+          // Recompute all page dimensions with the new base scale
+          const n = pdf.numPages;
+          const newAllMeta: PageMeta[] = [];
+          for (let pi = 1; pi <= n; pi++) {
+            const pg = await pdf.getPage(pi);
+            const pgvp = pg.getViewport({ scale: newBase });
+            newAllMeta.push({ width: Math.floor(pgvp.width), height: Math.floor(pgvp.height) });
+          }
+          setPerPageMeta(newAllMeta);
           // Restore saved scroll position after pageMeta update triggers layout
           requestAnimationFrame(() => {
             if (savedScrollTopRef.current != null && el) {
@@ -2262,15 +2321,15 @@ export const PDFViewer: React.FC<Props> = ({
 
   /* ── Build page list with virtualization ──────────────────────────────────── */
   const pageList = useMemo(() => {
-    if (!pdf || !pageMeta) return null;
+    if (!pdf || perPageMeta.length === 0) return null;
     const scale = baseScaleRef.current * zoom;
-    const isSwapped = rotation === 90 || rotation === 270;
-    const cssW = Math.floor((isSwapped ? pageMeta.height : pageMeta.width) * zoom);
-    const cssH = Math.floor((isSwapped ? pageMeta.width : pageMeta.height) * zoom);
     const [lo, hi] = visibleRange;
 
     return Array.from({ length: numPages }, (_, i) => {
       const pageNum = i + 1;
+      const pgSize = getPageCssSize(pageNum);
+      const cssW = pgSize.w;
+      const cssH = pgSize.h;
 
       // Only render pages near the viewport; placeholders for the rest
       if (pageNum < lo || pageNum > hi) {
@@ -2309,10 +2368,11 @@ export const PDFViewer: React.FC<Props> = ({
     });
   }, [
     pdf,
-    pageMeta,
+    perPageMeta,
     zoom,
     rotation,
     numPages,
+    getPageCssSize,
     visibleRange,
     filePath,
     activeTool,
