@@ -24,11 +24,13 @@ import type {
   Annotation,
   HighlightAnnotation,
   DrawAnnotation,
+  ImageAnnotation,
 } from "../../../../shared/types";
 import type { PDFTool } from "./PDFToolbar";
 import { PDFToolbar } from "./PDFToolbar";
 import { FloatingActionBar, buildHighlightFromSelection } from "../FloatingActionBar";
 import { AnnotationLayer } from "./AnnotationLayer";
+import { v4 as uuidv4 } from 'uuid';
 import { Copy, Highlighter, Send, Search as SearchIcon, Camera, ExternalLink, StickyNote } from "lucide-react";
 import { NotePickerPopover } from "../NotePickerPopover";
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -1549,14 +1551,89 @@ export const PDFViewer: React.FC<Props> = ({
     }
   }, []);
 
+  /* ── Image upload handler — places at center of current page ───────────── */
+  const onAddImage = useCallback(() => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const dataUrl = e.target?.result as string;
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 0.3;
+          const aspect = img.naturalWidth / img.naturalHeight;
+          let w = maxDim;
+          let h = maxDim / aspect;
+          if (h > maxDim) { h = maxDim; w = maxDim * aspect; }
+          const ann: ImageAnnotation = {
+            id: uuidv4(), file_id: effectiveFileId, page: currentPage, type: 'image',
+            x: 0.5 - w / 2, y: 0.5 - h / 2,
+            width: w, height: h,
+            dataUrl,
+            rotation: 0,
+          };
+          onAnnotationCreated(ann);
+        };
+        img.src = dataUrl;
+      };
+      reader.readAsDataURL(file);
+    };
+    input.click();
+  }, [effectiveFileId, onAnnotationCreated, currentPage]);
+
+  /* ── Paste handler for images (always active) ──────────────────────────────── */
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type.startsWith('image/')) {
+          e.preventDefault();
+          const blob = items[i].getAsFile();
+          if (!blob) return;
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            const dataUrl = ev.target?.result as string;
+            const img = new Image();
+            img.onload = () => {
+              const maxDim = 0.3;
+              const aspect = img.naturalWidth / img.naturalHeight;
+              let w = maxDim;
+              let h = maxDim / aspect;
+              if (h > maxDim) { h = maxDim; w = maxDim * aspect; }
+              const ann: ImageAnnotation = {
+                id: uuidv4(), file_id: effectiveFileId, page: currentPage, type: 'image',
+                x: 0.5 - w / 2, y: 0.5 - h / 2,
+                width: w, height: h,
+                dataUrl,
+                rotation: 0,
+              };
+              onAnnotationCreated(ann);
+            };
+            img.src = dataUrl;
+          };
+          reader.readAsDataURL(blob);
+          break;
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [effectiveFileId, onAnnotationCreated, currentPage]);
+
   /* ── Save PDF ────────────────────────────────────────────────────────────── */
   const savePdf = useCallback(async () => {
     if (!filePath || saving) return;
     setSaving(true);
     try {
-      // 1. Persist pending annotations to DB
+      // 1. Persist pending annotations to DB (skip images — they're baked into PDF)
       if (vaultPath) {
         for (const ann of pendingAnnotations) {
+          if (ann.type === 'image') continue;
           await window.electronAPI.saveAnnotation(vaultPath, ann);
         }
         // 2. Delete erased annotations from DB
@@ -1688,6 +1765,50 @@ export const PDFViewer: React.FC<Props> = ({
           });
 
           pdfPage.pushOperators(popGraphicsState());
+        } else if (ann.type === "image") {
+          const img = ann as ImageAnnotation;
+          if (!img.dataUrl) continue;
+          try {
+            // Decode base64 data URL
+            const commaIdx = img.dataUrl.indexOf(',');
+            if (commaIdx < 0) continue;
+            const mime = img.dataUrl.substring(0, commaIdx).match(/data:([^;]+)/)?.[1] ?? '';
+            const b64 = img.dataUrl.substring(commaIdx + 1);
+            const binary = atob(b64.replace(/-/g, '+').replace(/_/g, '/'));
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+
+            let pdfImage;
+            if (mime === 'image/png') {
+              pdfImage = await pdfDoc.embedPng(bytes as any);
+            } else if (mime === 'image/jpeg' || mime === 'image/jpg') {
+              pdfImage = await pdfDoc.embedJpg(bytes as any);
+            } else {
+              continue; // unsupported format
+            }
+
+            // Clip image to page boundaries
+            const clipX = Math.max(0, img.x);
+            const clipY = Math.max(0, img.y);
+            const clipW = Math.min(1, img.x + img.width) - clipX;
+            const clipH = Math.min(1, img.y + img.height) - clipY;
+            if (clipW <= 0 || clipH <= 0) continue;
+
+            const imgW = clipW * pw;
+            const imgH = clipH * ph;
+            const imgX = clipX * pw;
+            // Convert top-left normalized coords to pdf-lib bottom-left system
+            const imgY = (1 - clipY) * ph - imgH;
+
+            pdfPage.drawImage(pdfImage, {
+              x: imgX,
+              y: imgY,
+              width: imgW,
+              height: imgH,
+            });
+          } catch (err) {
+            console.warn('[PDFViewer] Failed to embed image annotation:', err);
+          }
         }
       }
 
@@ -2456,6 +2577,7 @@ export const PDFViewer: React.FC<Props> = ({
         onSearchToggle={() => { setShowSearch((s) => !s); setTimeout(() => searchInputRef.current?.focus(), 50); }}
         onRotate={handleRotate}
         onRotateCcw={handleRotateCcw}
+        onAddImage={onAddImage}
       />
 
       {/* ── Toast notification ── */}

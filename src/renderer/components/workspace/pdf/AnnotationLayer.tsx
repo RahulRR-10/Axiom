@@ -6,6 +6,7 @@ import type {
   StickyAnnotation,
   DrawAnnotation,
   TextboxAnnotation,
+  ImageAnnotation,
 } from '../../../../shared/types';
 import type { PDFTool } from './PDFToolbar';
 
@@ -68,6 +69,21 @@ export const AnnotationLayer: React.FC<Props> = ({
   // Color picker popup for textbox editing
   const [showEditColorPicker, setShowEditColorPicker] = useState(false);
 
+  // ── Image selection state ───────────────────────────────────────────────
+  const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
+
+  // Resize drag state for images
+  const resizeRef = useRef<{
+    id: string;
+    handle: 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w';
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    origW: number;
+    origH: number;
+  } | null>(null);
+
   // ── Selected highlight state ────────────────────────────────────────────
   const [selectedHighlightId, setSelectedHighlightId] = useState<string | null>(null);
   const [showHlColorPicker, setShowHlColorPicker] = useState(false);
@@ -83,18 +99,42 @@ export const AnnotationLayer: React.FC<Props> = ({
     { label: 'Blue',   value: '#93c5fd' },
   ];
 
-  // Dismiss highlight/draw selection when tool changes away from 'none'
+  // Dismiss highlight/draw/image selection when tool changes away from 'none'
   useEffect(() => {
     if (activeTool !== 'none') {
       setSelectedHighlightId(null);
       setShowHlColorPicker(false);
       setSelectedDrawId(null);
       setShowDrawColorPicker(false);
+      setSelectedImageId(null);
     }
   }, [activeTool]);
 
+  // Dismiss image selection on outside click or Escape
+  useEffect(() => {
+    if (!selectedImageId) return;
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      let el: HTMLElement | null = target;
+      while (el) {
+        if (el.getAttribute && el.getAttribute('data-img-id')) return;
+        el = el.parentElement;
+      }
+      setSelectedImageId(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedImageId(null);
+    };
+    document.addEventListener('mousedown', onClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [selectedImageId]);
+
   // Drag state for annotations
-  const dragAnn = useRef<{ id: string; type: 'sticky' | 'textbox'; startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const dragAnn = useRef<{ id: string; type: 'sticky' | 'textbox' | 'image'; startX: number; startY: number; origX: number; origY: number; page?: number } | null>(null);
 
   // Refs to always have the latest text color / font size
   const textColorRef = useRef(propTextColor);
@@ -397,6 +437,10 @@ export const AnnotationLayer: React.FC<Props> = ({
               hit = ann; break;
             }
           }
+        } else if (ann.type === 'image') {
+          if (cx >= ann.x && cx <= ann.x + ann.width && cy >= ann.y && cy <= ann.y + ann.height) {
+            hit = ann; break;
+          }
         }
         if (hit) break;
       }
@@ -417,8 +461,10 @@ export const AnnotationLayer: React.FC<Props> = ({
     const handleMouseMove = (e: MouseEvent) => {
       if (!dragAnn.current || !wrapperRef.current) return;
       const rect = wrapperRef.current.getBoundingClientRect();
-      const newX = dragAnn.current.origX + (e.clientX - dragAnn.current.startX) / (rect.width || 1);
-      const newY = dragAnn.current.origY + (e.clientY - dragAnn.current.startY) / (rect.height || 1);
+      const pw = rect.width || 1;
+      const ph = rect.height || 1;
+      const newX = dragAnn.current.origX + (e.clientX - dragAnn.current.startX) / pw;
+      const newY = dragAnn.current.origY + (e.clientY - dragAnn.current.startY) / ph;
       const clampedX = Math.max(0, Math.min(1, newX));
       const clampedY = Math.max(0, Math.min(1, newY));
 
@@ -426,13 +472,52 @@ export const AnnotationLayer: React.FC<Props> = ({
       if (type === 'sticky') {
         const ann = allStickies.find(s => s.id === id);
         if (ann) onAnnotationUpdated({ ...ann, x: clampedX, y: clampedY });
-      } else {
+      } else if (type === 'textbox') {
         const ann = allTextboxes.find(t => t.id === id);
         if (ann) onAnnotationUpdated({ ...ann, x: clampedX, y: clampedY });
+      } else if (type === 'image') {
+        const ann = allImagesRef.current.find(i => i.id === id);
+        if (ann) {
+          // Don't track page transitions during drag — let the image
+          // slide off the visible page naturally. On mouseup we'll
+          // check bounds and move the image to the correct page.
+          onAnnotationUpdated({
+            ...ann,
+            x: clampedX,
+            y: newY,  // unclamped so image slides off-page
+          });
+        }
       }
     };
 
     const handleMouseUp = () => {
+      const d = dragAnn.current;
+      if (d?.type === 'image') {
+        const ann = allImagesRef.current.find(i => i.id === d.id);
+        if (ann) {
+          let targetPage = ann.page;
+          let targetY = ann.y;
+
+          if (ann.y + ann.height <= 0 && ann.page > 1) {
+            // Entirely above the page → previous page, bottom edge
+            targetPage--;
+            targetY = Math.max(0, 1 - ann.height);
+          } else if (ann.y >= 1) {
+            // Entirely below the page → next page, top edge
+            targetPage++;
+            targetY = 0;
+          }
+
+          if (targetPage !== ann.page || targetY !== ann.y) {
+            onAnnotationUpdated({
+              ...ann,
+              x: ann.x,
+              y: targetY,
+              page: targetPage,
+            });
+          }
+        }
+      }
       dragAnn.current = null;
     };
 
@@ -443,6 +528,67 @@ export const AnnotationLayer: React.FC<Props> = ({
       window.removeEventListener('mouseup', handleMouseUp);
     };
   }, [wrapperRef, onAnnotationUpdated, annotations]);
+
+  /* ── Image resize drag ────────────────────────────────────────────────── */
+  useEffect(() => {
+    const handleMouseMove = (e: MouseEvent) => {
+      if (!resizeRef.current || !wrapperRef.current) return;
+      const rect = wrapperRef.current.getBoundingClientRect();
+      const dx = (e.clientX - resizeRef.current.startX) / (rect.width || 1);
+      const dy = (e.clientY - resizeRef.current.startY) / (rect.height || 1);
+      const { id, handle, origX, origY, origW, origH } = resizeRef.current;
+      const ann = allImagesRef.current.find(i => i.id === id);
+      if (!ann) return;
+
+      let newX = origX, newY = origY, newW = origW, newH = origH;
+      const aspect = origW / origH;
+
+      // Corner handles: free resize but lock aspect ratio
+      if (handle === 'se') {
+        newW = Math.max(0.02, origW + dx);
+        newH = newW / aspect;
+      } else if (handle === 'sw') {
+        newW = Math.max(0.02, origW - dx);
+        newH = newW / aspect;
+        newX = origX + origW - newW;
+      } else if (handle === 'ne') {
+        newW = Math.max(0.02, origW + dx);
+        newH = newW / aspect;
+        newY = origY + origH - newH;
+      } else if (handle === 'nw') {
+        newW = Math.max(0.02, origW - dx);
+        newH = newW / aspect;
+        newX = origX + origW - newW;
+        newY = origY + origH - newH;
+      } else if (handle === 'e') {
+        newW = Math.max(0.02, origW + dx);
+      } else if (handle === 'w') {
+        newW = Math.max(0.02, origW - dx);
+        newX = origX + origW - newW;
+      } else if (handle === 's') {
+        newH = Math.max(0.02, origH + dy);
+      } else if (handle === 'n') {
+        newH = Math.max(0.02, origH - dy);
+        newY = origY + origH - newH;
+      }
+
+      newX = Math.max(0, Math.min(1 - newW, newX));
+      newY = Math.max(0, Math.min(1 - newH, newY));
+
+      onAnnotationUpdated({ ...ann, x: newX, y: newY, width: newW, height: newH });
+    };
+
+    const handleMouseUp = () => {
+      resizeRef.current = null;
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [wrapperRef, onAnnotationUpdated]);
 
   /* ═══════════════════════════════════════════════════════════════════════════
      MERGE ANNOTATIONS
@@ -467,8 +613,14 @@ export const AnnotationLayer: React.FC<Props> = ({
     (a): a is TextboxAnnotation => a.type === 'textbox',
   );
 
+  const allImages = annotations.filter(
+    (a): a is ImageAnnotation => a.type === 'image',
+  );
+  const allImagesRef = useRef<ImageAnnotation[]>([]);
+  allImagesRef.current = allImages;
+
   /* ═══════════════════════════════════════════════════════════════════════════
-     HELPER: SVG points string
+      HELPER: SVG points string
   ═══════════════════════════════════════════════════════════════════════════ */
   const toSvgPoints = (pts: Array<{ x: number; y: number }>) =>
     pts.map(p => `${p.x * cssWidth},${p.y * cssHeight}`).join(' ');
@@ -1183,6 +1335,118 @@ export const AnnotationLayer: React.FC<Props> = ({
           />
         </div>
       )}
+
+      {/* ── Image annotations ── */}
+      {allImages.map(img => {
+        const isSelected = selectedImageId === img.id;
+        const handleSize = 8;
+        const handleStyle: React.CSSProperties = {
+          position: 'absolute',
+          width: handleSize,
+          height: handleSize,
+          background: 'white',
+          border: '1px solid #4a9eff',
+          borderRadius: 1,
+          zIndex: 22,
+          cursor: 'pointer',
+          pointerEvents: 'all',
+        };
+
+        return (
+          <div
+            key={`img-${img.id}`}
+            data-img-id={img.id}
+            style={{
+              position: 'absolute',
+              top: img.y * cssHeight,
+              left: img.x * cssWidth,
+              width: img.width * cssWidth,
+              height: img.height * cssHeight,
+              pointerEvents: 'all',
+              cursor: isSelected ? 'default' : 'move',
+              zIndex: isSelected ? 20 : 4,
+              outline: isSelected ? '2px solid #4a9eff' : 'none',
+              outlineOffset: 1,
+              borderRadius: 1,
+            }}
+            onMouseDown={e => {
+              e.stopPropagation();
+              if (!isSelected) setSelectedImageId(img.id);
+              dragAnn.current = {
+                id: img.id, type: 'image',
+                startX: e.clientX, startY: e.clientY,
+                origX: img.x, origY: img.y,
+                page: img.page,
+              };
+            }}
+            onClick={e => e.stopPropagation()}
+          >
+            <img
+              src={img.dataUrl}
+              alt=""
+              draggable={false}
+              style={{
+                width: '100%', height: '100%',
+                objectFit: 'fill',
+                pointerEvents: 'none',
+                userSelect: 'none',
+                display: 'block',
+              }}
+            />
+
+            {/* Resize handles */}
+            {isSelected && (
+              <>
+                {/* Corners */}
+                <div style={{ ...handleStyle, top: -handleSize / 2, left: -handleSize / 2, cursor: 'nwse-resize' }}
+                  onMouseDown={e => { e.stopPropagation(); e.preventDefault();
+                    resizeRef.current = { id: img.id, handle: 'nw', startX: e.clientX, startY: e.clientY, origX: img.x, origY: img.y, origW: img.width, origH: img.height }; }} />
+                <div style={{ ...handleStyle, top: -handleSize / 2, right: -handleSize / 2, cursor: 'nesw-resize' }}
+                  onMouseDown={e => { e.stopPropagation(); e.preventDefault();
+                    resizeRef.current = { id: img.id, handle: 'ne', startX: e.clientX, startY: e.clientY, origX: img.x, origY: img.y, origW: img.width, origH: img.height }; }} />
+                <div style={{ ...handleStyle, bottom: -handleSize / 2, left: -handleSize / 2, cursor: 'nesw-resize' }}
+                  onMouseDown={e => { e.stopPropagation(); e.preventDefault();
+                    resizeRef.current = { id: img.id, handle: 'sw', startX: e.clientX, startY: e.clientY, origX: img.x, origY: img.y, origW: img.width, origH: img.height }; }} />
+                <div style={{ ...handleStyle, bottom: -handleSize / 2, right: -handleSize / 2, cursor: 'nwse-resize' }}
+                  onMouseDown={e => { e.stopPropagation(); e.preventDefault();
+                    resizeRef.current = { id: img.id, handle: 'se', startX: e.clientX, startY: e.clientY, origX: img.x, origY: img.y, origW: img.width, origH: img.height }; }} />
+                {/* Edges */}
+                <div style={{ ...handleStyle, top: -handleSize / 2, left: '50%', marginLeft: -handleSize / 2, cursor: 'ns-resize' }}
+                  onMouseDown={e => { e.stopPropagation(); e.preventDefault();
+                    resizeRef.current = { id: img.id, handle: 'n', startX: e.clientX, startY: e.clientY, origX: img.x, origY: img.y, origW: img.width, origH: img.height }; }} />
+                <div style={{ ...handleStyle, bottom: -handleSize / 2, left: '50%', marginLeft: -handleSize / 2, cursor: 'ns-resize' }}
+                  onMouseDown={e => { e.stopPropagation(); e.preventDefault();
+                    resizeRef.current = { id: img.id, handle: 's', startX: e.clientX, startY: e.clientY, origX: img.x, origY: img.y, origW: img.width, origH: img.height }; }} />
+                <div style={{ ...handleStyle, left: -handleSize / 2, top: '50%', marginTop: -handleSize / 2, cursor: 'ew-resize' }}
+                  onMouseDown={e => { e.stopPropagation(); e.preventDefault();
+                    resizeRef.current = { id: img.id, handle: 'w', startX: e.clientX, startY: e.clientY, origX: img.x, origY: img.y, origW: img.width, origH: img.height }; }} />
+                <div style={{ ...handleStyle, right: -handleSize / 2, top: '50%', marginTop: -handleSize / 2, cursor: 'ew-resize' }}
+                  onMouseDown={e => { e.stopPropagation(); e.preventDefault();
+                    resizeRef.current = { id: img.id, handle: 'e', startX: e.clientX, startY: e.clientY, origX: img.x, origY: img.y, origW: img.width, origH: img.height }; }} />
+
+                {/* Delete button */}
+                <button
+                  type="button"
+                  onClick={e => { e.stopPropagation(); onAnnotationDeleted(img.id); setSelectedImageId(null); }}
+                  style={{
+                    position: 'absolute',
+                    top: -10, right: -10,
+                    width: 18, height: 18, borderRadius: '50%',
+                    background: 'rgba(0,0,0,0.7)', border: 'none',
+                    cursor: 'pointer', padding: 0, zIndex: 23,
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    color: '#ff6b6b', fontSize: 11, lineHeight: 1,
+                    pointerEvents: 'all',
+                  }}
+                  title="Delete image"
+                >
+                  ✕
+                </button>
+              </>
+            )}
+          </div>
+        );
+      })}
     </>
   );
 };

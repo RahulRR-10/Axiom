@@ -134,4 +134,14 @@ export type TextboxAnnotation = AnnotationBase & {
   fontSize: number; // in px at 100% zoom
 };
 
-export type Annotation = HighlightAnnotation | StickyAnnotation | DrawAnnotation | TextboxAnnotation;
+export type ImageAnnotation = AnnotationBase & {
+  type: 'image';
+  x: number;       // normalized 0-1 (top-left)
+  y: number;       // normalized 0-1 (top-left)
+  width: number;   // normalized 0-1
+  height: number;  // normalized 0-1
+  dataUrl: string; // base64 data URL (only in memory before save; cleared after flatten)
+  rotation: number; // degrees
+};
+
+export type Annotation = HighlightAnnotation | StickyAnnotation | DrawAnnotation | TextboxAnnotation | ImageAnnotation;

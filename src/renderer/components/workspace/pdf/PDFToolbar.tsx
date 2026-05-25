@@ -11,6 +11,7 @@ import {
   Search,
   RotateCw,
   RotateCcw,
+  Image as ImageIcon,
 } from 'lucide-react';
 
 export type PDFTool =
@@ -58,6 +59,7 @@ type Props = {
   onSearchToggle?:   () => void;
   onRotate?:         () => void;
   onRotateCcw?:      () => void;
+  onAddImage?:       () => void;
 };
 
 export const PDFToolbar: React.FC<Props> = ({
@@ -79,6 +81,7 @@ export const PDFToolbar: React.FC<Props> = ({
   onSearchToggle,
   onRotate,
   onRotateCcw,
+  onAddImage,
 }) => {
   const [colorOpen, setColorOpen]       = useState(false);
   const [editingPage, setEditingPage]   = useState(false);
@@ -86,9 +89,11 @@ export const PDFToolbar: React.FC<Props> = ({
   const pageInputRef = useRef<HTMLInputElement>(null);
   const [fontSizeOpen, setFontSizeOpen] = useState(false);
   const [textColorOpen, setTextColorOpen] = useState(false);
+  const [imageOpen, setImageOpen] = useState(false);
   const colorRef    = useRef<HTMLDivElement>(null);
   const fontRef     = useRef<HTMLDivElement>(null);
   const textColRef  = useRef<HTMLDivElement>(null);
+  const imageRef    = useRef<HTMLDivElement>(null);
 
   // Close dropdowns on outside click
   useEffect(() => {
@@ -96,6 +101,7 @@ export const PDFToolbar: React.FC<Props> = ({
       if (colorRef.current && !colorRef.current.contains(e.target as Node)) setColorOpen(false);
       if (fontRef.current && !fontRef.current.contains(e.target as Node)) setFontSizeOpen(false);
       if (textColRef.current && !textColRef.current.contains(e.target as Node)) setTextColorOpen(false);
+      if (imageRef.current && !imageRef.current.contains(e.target as Node)) setImageOpen(false);
     };
     document.addEventListener('mousedown', handler);
     return () => document.removeEventListener('mousedown', handler);
@@ -255,6 +261,34 @@ export const PDFToolbar: React.FC<Props> = ({
           </div>
         </div>
         <button type="button" onClick={() => toggle('draw')}     className={btnClass('draw')}    title="Draw"><Pencil size={16} /></button>
+        <div className="relative" ref={imageRef}>
+          <button
+            type="button"
+            onClick={() => { setImageOpen(o => !o); setColorOpen(false); setFontSizeOpen(false); setTextColorOpen(false); }}
+            className={imageOpen ? 'h-8 w-8 flex items-center justify-center rounded bg-[#3a3a3a] text-[#e4e4e4]' : 'h-8 w-8 flex items-center justify-center rounded text-[#8a8a8a] hover:bg-[#2a2a2a] hover:text-[#d4d4d4]'}
+            title="Add Image"
+          >
+            <ImageIcon size={16} />
+          </button>
+          {imageOpen && (
+            <div
+              style={{
+                position: 'absolute', top: '36px', left: 0,
+                background: '#2d2d2d', border: '1px solid #444',
+                borderRadius: '8px', padding: '4px', zIndex: 100,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => { setImageOpen(false); onAddImage?.(); }}
+                className="block w-full text-left px-3 py-1.5 text-xs text-[#ccc] rounded hover:bg-[#3a3a3a] hover:text-white transition-colors"
+              >
+                Add Image
+              </button>
+            </div>
+          )}
+        </div>
         <button type="button" onClick={() => toggle('eraser')}   className={btnClass('eraser')}  title="Eraser"><Eraser size={16} /></button>
       </div>
 
