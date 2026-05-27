@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Settings } from "lucide-react";
 
 import type { SearchResult } from "../../../shared/types";
 import { buildVaultPrompt } from "../../utils/buildVaultPrompt";
@@ -73,6 +74,11 @@ export const AIPanel: React.FC<AIPanelProps> = ({ vaultPath, onSourcesUpdate }) 
   const [loading, setLoading] = useState(false);
   const [, setError] = useState<string | null>(null);
 
+  // ── Settings modal ─────────────────────────────────────────────────────────
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [draftSendToAIPrompt, setDraftSendToAIPrompt] = useState('');
+  const [draftStudyAssistantPrompt, setDraftStudyAssistantPrompt] = useState('');
+
   // ── Close picker on outside click ─────────────────────────────────────────
 
   useEffect(() => {
@@ -107,6 +113,27 @@ export const AIPanel: React.FC<AIPanelProps> = ({ vaultPath, onSourcesUpdate }) 
       return next;
     });
   }, []);
+
+  // ── Settings: open modal with saved prompts ────────────────────────────────
+  const openSettings = useCallback(() => {
+    setDraftSendToAIPrompt(localStorage.getItem('ai-prompt-send-to-ai') ?? '');
+    setDraftStudyAssistantPrompt(localStorage.getItem('ai-prompt-study-assistant') ?? '');
+    setSettingsOpen(true);
+  }, []);
+
+  const handleSavePrompts = useCallback((): void => {
+    if (draftSendToAIPrompt.trim()) {
+      localStorage.setItem('ai-prompt-send-to-ai', draftSendToAIPrompt.trim());
+    } else {
+      localStorage.removeItem('ai-prompt-send-to-ai');
+    }
+    if (draftStudyAssistantPrompt.trim()) {
+      localStorage.setItem('ai-prompt-study-assistant', draftStudyAssistantPrompt.trim());
+    } else {
+      localStorage.removeItem('ai-prompt-study-assistant');
+    }
+    setSettingsOpen(false);
+  }, [draftSendToAIPrompt, draftStudyAssistantPrompt]);
 
   // ── Persist last active AI service ───────────────────────────────────────────
   useEffect(() => {
@@ -159,9 +186,10 @@ export const AIPanel: React.FC<AIPanelProps> = ({ vaultPath, onSourcesUpdate }) 
       setError(null);
 
       try {
+        const savedPrompt = localStorage.getItem('ai-prompt-send-to-ai');
         const instruction = customPrompt?.trim()
           ? customPrompt.trim()
-          : 'Explain the following text clearly and concisely.';
+          : (savedPrompt?.trim() || 'Explain the following text clearly and concisely.');
 
         const prompt = [
           instruction,
@@ -210,7 +238,8 @@ export const AIPanel: React.FC<AIPanelProps> = ({ vaultPath, onSourcesUpdate }) 
         const results = allResults.slice(0, 2);
 
         // 2. Build grounded prompt
-        const prompt = buildVaultPrompt(question, results);
+        const savedStudyPrompt = localStorage.getItem('ai-prompt-study-assistant');
+        const prompt = buildVaultPrompt(question, results, savedStudyPrompt ?? undefined);
 
         // 3. Inject into active webview
         const { success, error: injErr } = await window.electronAPI.vaultInject(
@@ -294,6 +323,16 @@ export const AIPanel: React.FC<AIPanelProps> = ({ vaultPath, onSourcesUpdate }) 
           })}
         </div>
 
+        {/* Settings gear */}
+        <button
+          type="button"
+          onClick={openSettings}
+          className="shrink-0 px-2 text-[#5a5a5a] hover:text-[#aaa] hover:bg-[#222] text-sm transition-colors flex items-center border-l border-[#2a2a2a]"
+          title="AI Prompt Settings"
+        >
+          <Settings size={14} />
+        </button>
+
         {/* + button — outside scroll container so dropdown isn't clipped */}
         <div ref={pickerRef} className="relative shrink-0 flex items-stretch border-l border-[#2a2a2a]">
           <button
@@ -321,6 +360,57 @@ export const AIPanel: React.FC<AIPanelProps> = ({ vaultPath, onSourcesUpdate }) 
           )}
         </div>
       </div>
+
+      {/* ── Settings modal ── */}
+      {settingsOpen && (
+        <div className="absolute inset-0 z-[100] flex items-center justify-center bg-black/50">
+          <div
+            className="bg-[#252525] border border-[#333] rounded-lg shadow-xl p-4 w-[420px] max-h-[80vh] flex flex-col gap-3"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <h2 className="text-xs font-semibold text-[#ccc] tracking-wide uppercase">
+              AI Prompt Settings
+            </h2>
+
+            <label className="text-[10px] text-[#7a7a7a] leading-tight">
+              Default prompt for <span className="text-[#999]">Send to AI</span>
+            </label>
+            <textarea
+              value={draftSendToAIPrompt}
+              onChange={(e) => setDraftSendToAIPrompt(e.target.value)}
+              placeholder="Explain the following text clearly and concisely."
+              className="bg-[#1a1a1a] text-[#d4d4d4] text-xs border border-[#3a3a3a] rounded p-2 resize-none min-h-[60px] outline-none placeholder:text-[#5a5a5a] font-mono leading-relaxed"
+            />
+
+            <label className="text-[10px] text-[#7a7a7a] leading-tight">
+              Default system prompt for <span className="text-[#999]">Study Assistant</span>
+            </label>
+            <textarea
+              value={draftStudyAssistantPrompt}
+              onChange={(e) => setDraftStudyAssistantPrompt(e.target.value)}
+              placeholder={"You are a study assistant.\n\nAnswer based on the study material provided below.\nIf the material does not contain enough information, make it clear which parts of your answer come from the material and which are from general knowledge."}
+              className="bg-[#1a1a1a] text-[#d4d4d4] text-xs border border-[#3a3a3a] rounded p-2 resize-none min-h-[140px] outline-none placeholder:text-[#5a5a5a] font-mono leading-relaxed"
+            />
+
+            <div className="flex justify-end gap-2 mt-1">
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                className="px-3 py-1.5 text-xs text-[#8a8a8a] hover:text-[#ccc] rounded hover:bg-[#333] transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSavePrompts}
+                className="px-3 py-1.5 text-xs text-white bg-[#4a9eff] rounded hover:bg-[#3a8eef] transition-colors"
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── Loading indicator ── */}
       {loading && (
