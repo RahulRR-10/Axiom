@@ -7,11 +7,11 @@ import { registerSearchHandlers } from './ipc/searchHandlers';
 import { registerAnnotationHandlers } from './ipc/annotationHandlers';
 import { registerNotesHandlers } from './ipc/notesHandlers';
 import { setupAISessions, writeWebviewPreload } from './ai/spoofing';
-import { injectPrompt } from './ai/vaultInject';
+import { injectImage, injectPrompt } from './ai/vaultInject';
 import { initAppUpdater } from './updater';
 import { initEmbedders, teardownEmbedders } from './workers/embedderManager';
 import { AI_CHANNELS, SCREENSHOT_CHANNELS } from '../shared/ipc/channels';
-import type { VaultInjectRequest, VaultInjectResponse } from '../shared/ipc/contracts';
+import type { VaultInjectImageRequest, VaultInjectImageResponse, VaultInjectRequest, VaultInjectResponse } from '../shared/ipc/contracts';
 import { writeLog } from './logger';
 
 declare const MAIN_WINDOW_WEBPACK_ENTRY: string;
@@ -368,6 +368,15 @@ app.whenReady().then(() => {
       return { success: false, error: `Webview for ${req.provider} not ready` };
     }
     return injectPrompt(wc, req.serviceId, req.prompt);
+  });
+
+  ipcMain.handle(AI_CHANNELS.VAULT_INJECT_IMAGE, async (_, req: VaultInjectImageRequest): Promise<VaultInjectImageResponse> => {
+    try { writeLog('IPC:received', `ai:vaultInjectImage provider:${req.provider}`); } catch { /* ignore */ }
+    const wc = webviewMap.get(req.provider);
+    if (!wc) {
+      return { success: false, error: `Webview for ${req.provider} not ready` };
+    }
+    return injectImage(wc, req.serviceId, req.imageBase64);
   });
 
   logStep('createWindow');

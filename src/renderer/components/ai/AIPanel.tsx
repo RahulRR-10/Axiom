@@ -218,6 +218,35 @@ export const AIPanel: React.FC<AIPanelProps> = ({ vaultPath, onSourcesUpdate }) 
     return () => window.removeEventListener("sendToAI", handler);
   }, [activeTabId, loading]);
 
+  // ── Listen for screenshotToAI event from ScreenshotOverlay ────────────────
+
+  useEffect(() => {
+    const handler = async (e: Event): Promise<void> => {
+      const { imageBase64 } = (e as CustomEvent<{ imageBase64: string }>).detail;
+      if (!imageBase64) return;
+
+      setError(null);
+
+      try {
+        const { success, error: injErr } = await window.electronAPI.vaultInjectImage(
+          activeTabId,
+          tabs.find((t) => t.instanceId === activeTabId)?.serviceId ?? activeTabId,
+          imageBase64,
+        );
+
+        if (!success) {
+          setError(injErr ?? "Failed to send screenshot to AI");
+        }
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "Something went wrong";
+        setError(message);
+      }
+    };
+
+    window.addEventListener("screenshotToAI", handler);
+    return () => window.removeEventListener("screenshotToAI", handler);
+  }, [activeTabId]);
+
   // ── Listen for ai:ask event from AppLayout ─────────────────────────────────
 
   useEffect(() => {

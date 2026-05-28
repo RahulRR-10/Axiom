@@ -55,6 +55,7 @@ export const WINDOW_CHANNELS = {
 
 export const AI_CHANNELS = {
   VAULT_INJECT: 'ai:vault-inject',
+  VAULT_INJECT_IMAGE: 'ai:vault-inject-image',
   REGISTER_WEBVIEW: 'ai:register-webview',
 } as const;
 

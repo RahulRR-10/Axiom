@@ -89,6 +89,10 @@ export type NotesExportPdfResponse = string; // absolute path of the written PDF
 // ── ai:vault-inject ─────────────────────────────────────────────────────────
 export type VaultInjectRequest = { provider: string; serviceId: string; prompt: string };
 export type VaultInjectResponse = { success: boolean; error?: string };
+
+// ── ai:vault-inject-image ────────────────────────────────────────────────────
+export type VaultInjectImageRequest = { provider: string; serviceId: string; imageBase64: string };
+export type VaultInjectImageResponse = { success: boolean; error?: string };
 // ── notes:append ─────────────────────────────────────────────────────────
 export type NotesAppendRequest = {
   vaultPath: string;

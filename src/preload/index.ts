@@ -228,6 +228,9 @@ const electronAPI = {
   vaultInject: (provider: string, serviceId: string, prompt: string): Promise<{ success: boolean; error?: string }> =>
     ipcRenderer.invoke(AI_CHANNELS.VAULT_INJECT, { provider, serviceId, prompt }),
 
+  vaultInjectImage: (provider: string, serviceId: string, imageBase64: string): Promise<{ success: boolean; error?: string }> =>
+    ipcRenderer.invoke(AI_CHANNELS.VAULT_INJECT_IMAGE, { provider, serviceId, imageBase64 }),
+
   // ── Window controls ──────────────────────────────────────────────────────
   minimizeWindow: (): Promise<void> =>
     ipcRenderer.invoke(WINDOW_CHANNELS.MINIMIZE),

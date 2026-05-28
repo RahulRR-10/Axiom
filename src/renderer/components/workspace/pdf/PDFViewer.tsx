@@ -1585,9 +1585,25 @@ export const PDFViewer: React.FC<Props> = ({
     input.click();
   }, [effectiveFileId, onAnnotationCreated, currentPage]);
 
-  /* ── Paste handler for images (always active) ──────────────────────────────── */
+  /* -- Paste handler for images ------------------------------------------------ */
   useEffect(() => {
+    if (!isActive) return;          // Only handle paste when this PDF tab is active
+
     const onPaste = (e: ClipboardEvent) => {
+      // Don't intercept paste when the screenshot overlay is visible
+      if (document.querySelector('[style*="z-index: 99999"]')) {
+        return;
+      }
+
+      // Don't intercept paste when focus is inside an input, textarea, or
+      // contenteditable element that isn't part of the PDF viewer
+      const active = document.activeElement;
+      if (active) {
+        const tag = active.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'WEBVIEW') return;
+        if ((active as HTMLElement).isContentEditable) return;
+      }
+
       const items = e.clipboardData?.items;
       if (!items) return;
       for (let i = 0; i < items.length; i++) {
@@ -1623,7 +1639,7 @@ export const PDFViewer: React.FC<Props> = ({
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [effectiveFileId, onAnnotationCreated, currentPage]);
+  }, [isActive, effectiveFileId, onAnnotationCreated, currentPage]);
 
   /* ── Save PDF ────────────────────────────────────────────────────────────── */
   const savePdf = useCallback(async () => {

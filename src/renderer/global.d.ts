@@ -75,6 +75,7 @@ declare global {
       getAIPreloadPath: () => Promise<string>;
       registerWebview: (provider: string, webContentsId: number) => void;
       vaultInject: (provider: string, serviceId: string, prompt: string) => Promise<{ success: boolean; error?: string }>;
+      vaultInjectImage: (provider: string, serviceId: string, imageBase64: string) => Promise<{ success: boolean; error?: string }>;
 
       // ── Window controls ────────────────────────────────────────────────
       minimizeWindow: () => Promise<void>;

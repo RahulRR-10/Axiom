@@ -42,6 +42,7 @@ export const ScreenshotOverlay: React.FC = () => {
   const [finalized, setFinalized] = useState(false);
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [sending, setSending] = useState(false);
 
   // The loaded Image element — only valid after onload fires
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -68,6 +69,7 @@ export const ScreenshotOverlay: React.FC = () => {
       setFinalized(false);
       setCopied(false);
       setSaved(false);
+      setSending(false);
     };
     return window.electronAPI.onScreenshotCaptured(handler);
   }, []);
@@ -78,6 +80,7 @@ export const ScreenshotOverlay: React.FC = () => {
     setFinalized(false);
     setCopied(false);
     setSaved(false);
+    setSending(false);
   }, []);
 
   // ── Crop helper ─────────────────────────────────────────────────────
@@ -139,6 +142,24 @@ export const ScreenshotOverlay: React.FC = () => {
       console.error('Screenshot download failed', err);
     }
   }, [cropToBlob]);
+
+  const sendToAI = useCallback(async () => {
+    try {
+      const blob = await cropToBlob();
+      if (!blob) return;
+      setSending(true);
+      const reader = new FileReader();
+      reader.onload = () => {
+        const base64 = (reader.result as string).split(',')[1];
+        window.dispatchEvent(new CustomEvent('screenshotToAI', { detail: { imageBase64: base64 } }));
+        setTimeout(() => close(), 600);
+      };
+      reader.readAsDataURL(blob);
+    } catch (err) {
+      console.error('Screenshot send to AI failed', err);
+      setSending(false);
+    }
+  }, [cropToBlob, close]);
 
   // ── Keyboard shortcuts ────────────────────────────────────────────
   useEffect(() => {
@@ -539,6 +560,47 @@ export const ScreenshotOverlay: React.FC = () => {
                   <line x1="12" y1="15" x2="12" y2="3" />
                 </svg>
                 {saved ? 'Saved!' : 'Download'}
+              </button>
+
+              {/* Send to AI button */}
+              <button
+                type="button"
+                onClick={(e) => { e.stopPropagation(); void sendToAI(); }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '0 16px',
+                  height: 36,
+                  borderRadius: 8,
+                  border: sending ? '1px solid #a78bfa' : '1px solid rgba(168, 139, 250, 0.4)',
+                  background: sending ? 'rgba(167, 139, 250, 0.15)' : 'rgba(168, 139, 250, 0.08)',
+                  color: sending ? '#c4b5fd' : '#a78bfa',
+                  cursor: 'pointer',
+                  fontSize: 13,
+                  fontWeight: 500,
+                  fontFamily: 'Inter, system-ui, sans-serif',
+                  transition: 'all 150ms ease',
+                  whiteSpace: 'nowrap',
+                }}
+                onMouseEnter={(e) => {
+                  if (!sending) {
+                    e.currentTarget.style.background = 'rgba(168, 139, 250, 0.18)';
+                  }
+                }}
+                onMouseLeave={(e) => {
+                  if (!sending) {
+                    e.currentTarget.style.background = 'rgba(168, 139, 250, 0.08)';
+                  }
+                }}
+                title="Send to AI"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 2a4 4 0 0 1 4 4c0 2-2 4-4 6-2-2-4-4-4-6a4 4 0 0 1 4-4z" />
+                  <path d="M12 18v4" />
+                  <path d="M8 22h8" />
+                </svg>
+                {sending ? 'Sending…' : 'Send to AI'}
               </button>
             </div>
           )}

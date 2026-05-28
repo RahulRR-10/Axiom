@@ -110,6 +110,13 @@ export const AppLayout: React.FC = () => {
     return () => window.removeEventListener('sendToAI', handler);
   }, []);
 
+  /* ── screenshotToAI → auto-expand AI panel ── */
+  useEffect(() => {
+    const handler = (): void => setAiCollapsed(false);
+    window.addEventListener('screenshotToAI', handler);
+    return () => window.removeEventListener('screenshotToAI', handler);
+  }, []);
+
   /* ── Ctrl+K → focus search ── */
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
