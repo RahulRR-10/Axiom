@@ -37,7 +37,7 @@ import { NotePickerPopover } from "../NotePickerPopover";
 require("../../../styles/pdf-text-layer.css");
 
 /* ─── pdf.js setup ─────────────────────────────────────────────────────────── */
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+// eslint-disable-next-line @typescript-eslint/no-var-requires
 const pdfjsLib = require("pdfjs-dist") as typeof import("pdfjs-dist");
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   "pdf.worker.min.mjs",
@@ -45,7 +45,21 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 ).href;
 
 const PAGE_GAP = 16;
-const BUFFER_PX = 1200; // render pages within this many pixels of the viewport
+
+/* ─── Rendering budgets ─────────────────────────────────────────────────────
+ * A full-page canvas at 4x zoom and 2x DPR can be ~100M pixels (~475 MB).
+ * Keep every canvas inside a fixed budget so Chromium never has to discard
+ * the backing store or fail the allocation.  This is the same approach
+ * pdf.js's own viewer uses (maxCanvasPixels / maxCanvasDim).
+ */
+const MAX_CANVAS_PIXELS = 12_000_000;
+const MAX_CANVAS_DIM = 8192;
+const MAX_OFFSCREEN_PIXELS = 8_000_000;
+const MAX_RENDER_DPR = 2;
+const MAX_CONCURRENT_RENDERS = 2;
+const MAX_MOUNTED_PAGES = 4;
+const PAGE_PREFETCH_NORMAL = 2;
+const PAGE_PREFETCH_ZOOMED = 1;
 
 /** Module-level: page number where a drag-selection started.
  *  Used to keep that page mounted (skip virtualisation) so the
@@ -55,59 +69,108 @@ let activeDragAnchorPage: number | null = null;
 const shouldRenderPersistedOverlay = (annotation: Annotation) =>
   annotation.type === "sticky" || annotation.type === "textbox";
 
-/* ─── PDF document cache (bounded LRU, max 15) ──────────────────────────────── */
-const MAX_PDF_CACHE = 15;
-const pdfCache = new Map<string, PDFDocumentProxy>();
+/* ─── Types ─────────────────────────────────────────────────────────────────── */
+type PageMeta = { width: number; height: number };
 
+/* ─── PDF document lifecycle ────────────────────────────────────────────────── */
 function destroyPdfDoc(doc: PDFDocumentProxy | undefined): void {
   if (!doc) return;
   try { doc.destroy(); } catch { /* ignore */ }
 }
 
-function getCachedPdf(key: string): PDFDocumentProxy | undefined {
-  const val = pdfCache.get(key);
-  if (val !== undefined) {
-    // LRU promotion: delete & re-insert so it moves to end (most recently used)
-    pdfCache.delete(key);
-    pdfCache.set(key, val);
+/* ─── Global render queue ─────────────────────────────────────────────────────
+ * Limit simultaneous page rasterisation.  Without this a fast scroll can
+ * allocate several large canvases at once and push the GPU process over its
+ * memory limit.  Lower priority numbers run first, so the page under the
+ * viewport is rendered before prefetched neighbours.
+ */
+type RenderWaiter = { priority: number; grant: () => void };
+let activeRenderSlots = 0;
+const renderWaiters: RenderWaiter[] = [];
+
+function drainRenderQueue(): void {
+  while (activeRenderSlots < MAX_CONCURRENT_RENDERS && renderWaiters.length > 0) {
+    const waiter = renderWaiters.shift();
+    waiter?.grant();
   }
-  return val;
 }
 
-function setCachedPdf(key: string, doc: PDFDocumentProxy): void {
-  if (pdfCache.has(key)) {
-    pdfCache.delete(key);
-  } else if (pdfCache.size >= MAX_PDF_CACHE) {
-    const oldest = pdfCache.keys().next().value;
-    if (oldest !== undefined) {
-      destroyPdfDoc(pdfCache.get(oldest));
-      pdfCache.delete(oldest);
-    }
-  }
-  pdfCache.set(key, doc);
-}
-
-function deleteCachedPdf(key: string): void {
-  const doc = pdfCache.get(key);
-  pdfCache.delete(key);
-  destroyPdfDoc(doc);
-}
-
-// Evict cache entries when files are deleted (e.g. during note → PDF re-export)
-// so reopening the same path reads the fresh file from disk.
-if (typeof window !== 'undefined' && window.electronAPI?.onFileDeleted) {
-  window.electronAPI.onFileDeleted((deletedPath) => {
-    const norm = deletedPath.replace(/\\/g, '/').toLowerCase();
-    for (const [key] of pdfCache) {
-      if (key.replace(/\\/g, '/').toLowerCase() === norm) {
-        deleteCachedPdf(key);
-      }
-    }
+function acquireRenderSlot(priority: number): Promise<() => void> {
+  return new Promise((resolve) => {
+    const waiter: RenderWaiter = {
+      priority,
+      grant: () => {
+        activeRenderSlots++;
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          activeRenderSlots = Math.max(0, activeRenderSlots - 1);
+          drainRenderQueue();
+        });
+      },
+    };
+    renderWaiters.push(waiter);
+    renderWaiters.sort((a, b) => a.priority - b.priority);
+    drainRenderQueue();
   });
 }
 
-/* ─── Types ─────────────────────────────────────────────────────────────────── */
-type PageMeta = { width: number; height: number };
+/** Clamp a requested device-pixel scale so the resulting canvas stays within
+ *  our area and dimension budgets.  The canvas is still displayed at the
+ *  unclamped CSS size, so text/annotations remain correctly positioned. */
+function getSafeRenderScale(
+  baseViewport: { width: number; height: number },
+  requestedScale: number,
+): number {
+  const area = Math.max(1, baseViewport.width * baseViewport.height);
+  const maxAreaScale = Math.sqrt(MAX_CANVAS_PIXELS / area);
+  const maxDimScale =
+    MAX_CANVAS_DIM / Math.max(baseViewport.width, baseViewport.height, 1);
+  return Math.max(0.05, Math.min(requestedScale, maxAreaScale, maxDimScale));
+}
+
+/** Build per-page dimensions in parallel batches.  A sequential
+ *  getPage() loop is a noticeable stall on 1000+ page documents. */
+async function buildPageMeta(
+  doc: PDFDocumentProxy,
+  numPages: number,
+  baseScale: number,
+  fallbackMeta: PageMeta,
+  isCancelled: () => boolean,
+): Promise<PageMeta[] | null> {
+  const metas = new Array<PageMeta>(numPages);
+  const BATCH_SIZE = 8;
+
+  for (let start = 0; start < numPages; start += BATCH_SIZE) {
+    const end = Math.min(numPages, start + BATCH_SIZE);
+    const batch = await Promise.all(
+      Array.from({ length: end - start }, async (_, offset) => {
+        const index = start + offset;
+        try {
+          const page = await doc.getPage(index + 1);
+          const viewport = page.getViewport({ scale: baseScale });
+          return {
+            index,
+            meta: {
+              width: Math.floor(viewport.width),
+              height: Math.floor(viewport.height),
+            } as PageMeta,
+          };
+        } catch {
+          return { index, meta: null as PageMeta | null };
+        }
+      }),
+    );
+
+    if (isCancelled()) return null;
+    for (const { index, meta } of batch) {
+      metas[index] = meta ?? metas[index - 1] ?? fallbackMeta;
+    }
+  }
+
+  return metas;
+}
 
 type Props = {
   filePath: string;
@@ -150,6 +213,7 @@ const PDFPage = React.memo(function PDFPage({
   textColor: propTextColor,
   zoom: propZoom,
   renderNonce: _renderNonce,
+  currentPageRef,
   rotation = 0,
 }: {
   pdf: PDFDocumentProxy;
@@ -169,6 +233,9 @@ const PDFPage = React.memo(function PDFPage({
   textColor: string;
   zoom: number;
   renderNonce: number;
+  /** Stable ref to the viewer's current page — used only for render-queue
+   *  priority, so it does not cause PDFPage re-renders when it changes. */
+  currentPageRef: React.MutableRefObject<number>;
   rotation?: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -192,10 +259,6 @@ const PDFPage = React.memo(function PDFPage({
     dblclick: null,
     div: null,
   }).current;
-
-  /* Exponential backoff retry counter for blank canvas detection.
-   * Reset to 0 on each successful render; increments up to 5 retries. */
-  const blankRetryCountRef = useRef(0);
 
   /* Visibility tracker — triggers re-render when page wrapper becomes visible
      after being hidden (e.g. tab switch, GPU bitmap discard). */
@@ -298,112 +361,118 @@ const PDFPage = React.memo(function PDFPage({
         setTimeout(() => setVisibilityTick((t) => t + 1), 100);
       }
     };
+    // When the GPU process comes back the canvas is blank again; repaint once
+    // the context has been restored instead of waiting for the next tab switch.
+    const onContextRestored = () => {
+      if (!cancelled) setVisibilityTick((t) => t + 1);
+    };
     canvas.addEventListener('contextlost', onContextLost);
+    canvas.addEventListener('contextrestored', onContextRestored);
 
     const doRender = async () => {
-      const page = await pdf.getPage(pageNum);
+      // Wait for a global render slot before parsing/rasterising.  Priority is
+      // the distance from the visible page so the page under the viewport is
+      // served before prefetched neighbours, even if they mounted first.
+      const renderPriority = Math.abs(pageNum - (currentPageRef.current || pageNum));
+      const releaseSlot = await acquireRenderSlot(renderPriority);
       if (cancelled) {
-        try { page.cleanup(); } catch { /* page may be destroyed */ }
+        releaseSlot();
         return;
       }
 
-      const rawDpr = window.devicePixelRatio || 1;
-      // Cap DPR to avoid enormous canvas sizes on high-DPI displays,
-      // which cause image-heavy PDFs to render very slowly.
-      const dpr = Math.min(rawDpr, 2);
-      const cssViewport = page.getViewport({ scale, rotation });
-      const canvasViewport = page.getViewport({ scale: scale * dpr, rotation });
-
-      // For rotation: blank the canvas immediately at the new size so the browser
-      // doesn't stretch old content to the wrong aspect ratio during async render.
-      if (sizeChangeIsRotation.current) {
-        canvas.width = Math.floor(canvasViewport.width);
-        canvas.height = Math.floor(canvasViewport.height);
-        canvas.style.width = `${cssWidth}px`;
-        canvas.style.height = `${cssHeight}px`;
-        canvas.style.transform = "";
-        canvas.style.transformOrigin = "";
-      }
-
-      // Render into an offscreen canvas so the visible canvas is never blank.
-      const offscreen = document.createElement("canvas");
-      offscreen.width = Math.floor(canvasViewport.width);
-      offscreen.height = Math.floor(canvasViewport.height);
-      const offCtx = offscreen.getContext("2d");
-      if (!offCtx || cancelled) {
-        page.cleanup();
-        return;
-      }
-
-      const task = page.render({
-        canvas: offscreen,
-        canvasContext: offCtx,
-        viewport: canvasViewport,
-      });
-      renderTask = task;
       try {
-        await task.promise;
-      } catch (err: any) {
-        // RenderingCancelledException is expected — not a real error
-        if (err?.name !== "RenderingCancelledException") console.error(err);
-        try { page.cleanup(); } catch { /* page may be destroyed */ }
-        return;
-      }
-      if (cancelled) {
-        try { page.cleanup(); } catch { /* page may be destroyed */ }
-        return;
-      }
-
-      // Atomically copy the offscreen render to the visible canvas.
-      // Resizing canvas.width/height auto-clears it, but we immediately
-      // draw the finished offscreen content so there is no blank frame.
-      canvas.width = offscreen.width;
-      canvas.height = offscreen.height;
-      canvas.style.width = `${cssWidth}px`;
-      canvas.style.height = `${cssHeight}px`;
-      canvas.style.transform = "";
-      canvas.style.transformOrigin = "";
-
-      const ctx = canvas.getContext("2d");
-      if (!ctx || cancelled) {
-        try { page.cleanup(); } catch { /* page may be destroyed */ }
-        return;
-      }
-      ctx.drawImage(offscreen, 0, 0);
-
-      // Verify canvas has actual pixel data — GPU may have discarded the bitmap
-      // while the tab was hidden.  Retry with exponential backoff (up to 5
-      // attempts) so transient GPU memory pressure doesn't leave a blank page.
-      try {
-        const cw = canvas.width;
-        const ch = canvas.height;
-        // Sample 5 points: center + 4 quadrants
-        const samplePoints: [number, number][] = [
-          [Math.floor(cw / 2), Math.floor(ch / 2)],
-          [Math.floor(cw / 4), Math.floor(ch / 4)],
-          [Math.floor(3 * cw / 4), Math.floor(ch / 4)],
-          [Math.floor(cw / 4), Math.floor(3 * ch / 4)],
-          [Math.floor(3 * cw / 4), Math.floor(3 * ch / 4)],
-        ];
-        let allTransparent = true;
-        for (const [px, py] of samplePoints) {
-          if (px >= 0 && py >= 0 && px < cw && py < ch) {
-            const pixel = ctx.getImageData(px, py, 1, 1);
-            if (pixel.data[3] !== 0) { allTransparent = false; break; }
-          }
+        const page = await pdf.getPage(pageNum);
+        if (cancelled) {
+          try { page.cleanup(); } catch { /* page may be destroyed */ }
+          return;
         }
-        if (allTransparent) {
-          blankRetryCountRef.current++;
-          if (blankRetryCountRef.current <= 5) {
-            const delay = 200 * Math.pow(2, blankRetryCountRef.current - 1);
-            setTimeout(() => setVisibilityTick((t) => t + 1), delay);
-          }
+
+        const rawDpr = window.devicePixelRatio || 1;
+        // Cap DPR to avoid enormous canvas sizes on high-DPI displays,
+        // which cause image-heavy PDFs to render very slowly.
+        const dpr = Math.min(rawDpr, MAX_RENDER_DPR);
+        const cssViewport = page.getViewport({ scale, rotation });
+        // Absolute pixel scale, clamped so the canvas stays inside the memory
+        // budget.  The canvas is still laid out at cssWidth x cssHeight, so
+        // text and annotation coordinates are unaffected by the clamp.
+        const baseViewport = page.getViewport({ scale: 1, rotation });
+        const requestedScale = scale * dpr;
+        const renderScale = getSafeRenderScale(baseViewport, requestedScale);
+        const canvasViewport = page.getViewport({ scale: renderScale, rotation });
+
+        // For rotation: blank the canvas immediately at the new size so the
+        // browser doesn't stretch old content to the wrong aspect ratio.
+        if (sizeChangeIsRotation.current) {
+          canvas.width = Math.floor(canvasViewport.width);
+          canvas.height = Math.floor(canvasViewport.height);
+          canvas.style.width = `${cssWidth}px`;
+          canvas.style.height = `${cssHeight}px`;
+          canvas.style.transform = "";
+          canvas.style.transformOrigin = "";
+        }
+
+        // Only double-buffer small pages.  A large offscreen canvas doubles
+        // the peak allocation for exactly the pages that are already
+        // expensive, so those render directly into the visible canvas.
+        const outputPixels = canvasViewport.width * canvasViewport.height;
+        const useOffscreen = outputPixels <= MAX_OFFSCREEN_PIXELS;
+        const renderTarget: HTMLCanvasElement = useOffscreen
+          ? document.createElement("canvas")
+          : canvas;
+        if (useOffscreen) {
+          renderTarget.width = Math.floor(canvasViewport.width);
+          renderTarget.height = Math.floor(canvasViewport.height);
         } else {
-          blankRetryCountRef.current = 0;
+          canvas.width = Math.floor(canvasViewport.width);
+          canvas.height = Math.floor(canvasViewport.height);
+          canvas.style.width = `${cssWidth}px`;
+          canvas.style.height = `${cssHeight}px`;
+          canvas.style.transform = "";
+          canvas.style.transformOrigin = "";
         }
-      } catch {
-        // getImageData may throw if canvas is tainted — ignore
-      }
+
+        const renderCtx = renderTarget.getContext("2d");
+        if (!renderCtx || cancelled) {
+          try { page.cleanup(); } catch { /* page may be destroyed */ }
+          return;
+        }
+
+        const task = page.render({
+          canvas: renderTarget,
+          canvasContext: renderCtx,
+          viewport: canvasViewport,
+        });
+        renderTask = task;
+        try {
+          await task.promise;
+        } catch (err: any) {
+          // RenderingCancelledException is expected — not a real error
+          if (err?.name !== "RenderingCancelledException") console.error(err);
+          try { page.cleanup(); } catch { /* page may be destroyed */ }
+          return;
+        }
+        if (cancelled) {
+          try { page.cleanup(); } catch { /* page may be destroyed */ }
+          return;
+        }
+
+        if (useOffscreen) {
+          // Atomically copy the finished offscreen render to the visible
+          // canvas so there is no blank frame.
+          canvas.width = renderTarget.width;
+          canvas.height = renderTarget.height;
+          canvas.style.width = `${cssWidth}px`;
+          canvas.style.height = `${cssHeight}px`;
+          canvas.style.transform = "";
+          canvas.style.transformOrigin = "";
+
+          const ctx = canvas.getContext("2d");
+          if (!ctx || cancelled) {
+            try { page.cleanup(); } catch { /* page may be destroyed */ }
+            return;
+          }
+          ctx.drawImage(renderTarget, 0, 0);
+        }
 
       textLayerDiv.innerHTML = "";
       textLayerDiv.style.setProperty("--scale-factor", `${scale}`);
@@ -852,15 +921,19 @@ const PDFPage = React.memo(function PDFPage({
       cleanupSelectionRef.dblclick = onDblClick;
       cleanupSelectionRef.div = textLayerDiv;
 
-      try { page.cleanup(); } catch { /* page may be destroyed */ }
+        try { page.cleanup(); } catch { /* page may be destroyed */ }
+      } finally {
+        releaseSlot();
+      }
     };
     doRender().catch(console.error);
 
     return () => {
       cancelled = true;
-      // Remove GPU context lost listener
+      // Remove GPU context listeners
       try {
         canvas.removeEventListener('contextlost', onContextLost);
+        canvas.removeEventListener('contextrestored', onContextRestored);
       } catch { /* ignore */ }
       // Cancel the in-flight pdf.js render task so it doesn't write to
       // the canvas after this component unmounts or re-renders
@@ -914,6 +987,7 @@ const PDFPage = React.memo(function PDFPage({
     <div
       ref={wrapRef}
       className="pdf-page-wrapper"
+      data-page-number={pageNum}
       style={{
         position: "relative",
         width: cssWidth,
@@ -992,28 +1066,6 @@ const PDFPage = React.memo(function PDFPage({
   );
 });
 
-/* ─── Placeholder for off-screen pages (keeps scroll height correct) ──────── */
-const PagePlaceholder = React.memo(function PagePlaceholder({
-  cssWidth,
-  cssHeight,
-}: {
-  cssWidth: number;
-  cssHeight: number;
-}) {
-  return (
-    <div
-      style={{
-        width: cssWidth,
-        height: cssHeight,
-        flexShrink: 0,
-        marginBottom: PAGE_GAP,
-        background: "#1e1e1e",
-        borderRadius: 2,
-      }}
-    />
-  );
-});
-
 /* ═══════════════════════════════════════════════════════════════════════════════
    PDFViewer — main component
 ═══════════════════════════════════════════════════════════════════════════════ */
@@ -1063,10 +1115,12 @@ export const PDFViewer: React.FC<Props> = ({
   /** Tracks the last applied initialPage + scrollNonce so the effect doesn't
    *  re-scroll when only pageMeta changes (e.g. after a tab switch). */
   const appliedInitialScrollRef = useRef<string | null>(null);
-  /** Tracks previous container dimensions for ResizeObserver hidden→visible
-   *  transition detection.  Using a ref (instead of a closure variable) avoids
-   *  desync when the ResizeObserver effect re-runs. */
-  const prevContainerSizeRef = useRef({ w: 0, h: 0 });
+  /** Width the current baseScale / page metadata was computed for.  The
+   *  ResizeObserver only rebuilds page dimensions when the real width changes;
+   *  hidden→visible transitions with the same width just repaint. */
+  const lastLayoutWidthRef = useRef(0);
+  /** Monotonic token so overlapping async layout rebuilds can be discarded. */
+  const layoutRebuildTokenRef = useRef(0);
 
   /* ── Toast state for "Note saved" notification ───────────────────────────── */
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -1132,6 +1186,9 @@ export const PDFViewer: React.FC<Props> = ({
   const prevActiveRef = useRef(isActive);
   const prevActiveInRenderRef = useRef(isActive);
   prevActiveInRenderRef.current = isActive;
+  /** Live active flag for event listeners that are registered once. */
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
   // Keep a ref to the latest DB annotations so onAnnotationUpdated can check
   // whether an annotation is already persisted without needing it as a dep.
   const annotationsRef = useRef<Annotation[]>([]);
@@ -1181,10 +1238,48 @@ export const PDFViewer: React.FC<Props> = ({
     };
   }, [perPageMeta, zoom, rotation]);
 
+  /** Compute the window of pages to keep mounted: every page intersecting the
+   *  viewport plus a page-based prefetch window (not a pixel buffer, which
+   *  degenerates at high zoom), capped so total canvas memory stays bounded. */
+  const getVisibleRange = useCallback(
+    (scrollTop: number, viewportH: number): [number, number] => {
+      if (cumulativeOffsets.length < 2 || numPages < 1) return [1, 1];
+
+      const firstVisible = getPageAtOffset(Math.max(0, scrollTop));
+      const lastVisible = Math.max(
+        firstVisible,
+        getPageAtOffset(Math.max(0, scrollTop + viewportH)),
+      );
+
+      let first = firstVisible;
+      let last = lastVisible;
+      const prefetch = zoom > 1.5 ? PAGE_PREFETCH_ZOOMED : PAGE_PREFETCH_NORMAL;
+      for (
+        let d = 0;
+        d < prefetch && last - first + 1 < MAX_MOUNTED_PAGES;
+        d++
+      ) {
+        if (first > 1) first--;
+        if (last < numPages && last - first + 1 < MAX_MOUNTED_PAGES) last++;
+      }
+
+      // Keep the drag-anchor page mounted so its DOM nodes stay alive.
+      if (activeDragAnchorPage != null) {
+        first = Math.min(first, activeDragAnchorPage);
+        last = Math.max(last, activeDragAnchorPage);
+      }
+
+      return [Math.max(1, first), Math.min(numPages, last)];
+    },
+    [cumulativeOffsets, getPageAtOffset, numPages, zoom],
+  );
+
   /* ── Load PDF ──────────────────────── */
   useEffect(() => {
     if (!filePath) return;
     let cancelled = false;
+    let doc: PDFDocumentProxy | null = null;
+    let handedOff = false;
     setLoading(true);
     setError(null);
     setPdf(null);
@@ -1198,20 +1293,17 @@ export const PDFViewer: React.FC<Props> = ({
     visiblePages.current.clear();
 
     (async () => {
-      // Check cache first
-      let doc = getCachedPdf(filePath);
-      if (!doc) {
-        const data = await window.electronAPI.readFile(filePath);
-        if (cancelled) return;
-        doc = await pdfjsLib.getDocument({ data }).promise;
-        if (cancelled) return;
-        setCachedPdf(filePath, doc);
-      }
+      const data = await window.electronAPI.readFile(filePath);
+      if (cancelled) return;
+      doc = await pdfjsLib.getDocument({ data }).promise;
+      if (cancelled) return;
 
       const n = doc.numPages;
-      if (n === 0 || cancelled) return;
-      setNumPages(n);
-      setPdf(doc);
+      if (n === 0) {
+        setError("PDF has no pages");
+        setLoading(false);
+        return;
+      }
 
       // Use page 1 for base scale (fit-to-width)
       const page1 = await doc.getPage(1);
@@ -1220,35 +1312,30 @@ export const PDFViewer: React.FC<Props> = ({
       const containerW = scrollRef.current?.clientWidth || 800;
       const baseScale = (containerW - 32) / vp1.width;
       baseScaleRef.current = baseScale;
+      lastLayoutWidthRef.current = containerW;
 
       const vp = page1.getViewport({ scale: baseScale });
       const page1Meta: PageMeta = {
         width: Math.floor(vp.width),
         height: Math.floor(vp.height),
       };
-      setPageMeta(page1Meta);
 
-      // Fetch actual dimensions for every page (reads only page metadata, fast).
-      // Falls back to page-1 dimensions if any page fails (e.g. doc destroyed).
-      const allMeta: PageMeta[] = [];
-      try {
-        for (let i = 1; i <= n; i++) {
-          if (cancelled) return;
-          const page = await doc.getPage(i);
-          const pvp = page.getViewport({ scale: baseScale });
-          allMeta.push({
-            width: Math.floor(pvp.width),
-            height: Math.floor(pvp.height),
-          });
-        }
-      } catch {
-        // If per-page fetch fails, fill remaining pages with page-1 dims
-        while (allMeta.length < n) {
-          allMeta.push({ ...page1Meta });
-        }
-      }
-      if (cancelled) return;
+      // Fetch actual dimensions for every page in parallel batches.  The old
+      // sequential getPage() loop stalled startup on 1000+ page documents.
+      const allMeta = await buildPageMeta(
+        doc,
+        n,
+        baseScale,
+        page1Meta,
+        () => cancelled,
+      );
+      if (cancelled || !allMeta) return;
+
+      setNumPages(n);
+      setPageMeta(page1Meta);
       setPerPageMeta(allMeta);
+      setPdf(doc);
+      handedOff = true;
       setLoading(false);
 
       // Restore scroll position after a save-triggered reload.
@@ -1274,8 +1361,24 @@ export const PDFViewer: React.FC<Props> = ({
       setError(String(err));
       setLoading(false);
     });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      // If the document never reached React state (unmount/reload while
+      // loading), destroy it here.  Once handed off, the [pdf] effect owns it.
+      if (doc && !handedOff) destroyPdfDoc(doc);
+    };
   }, [filePath, pdfLoadNonce]);
+
+  /* ── Own the PDF document lifetime ─────────────────────────────────────────
+     Destroy the previous document only after React has committed the new one.
+     The cleanup runs after the commit that swapped the state, so no mounted
+     page is still rendering from the old document.  This replaces the old
+     shared 15-document cache, which could destroy a document still in use by
+     an open tab. */
+  useEffect(() => {
+    if (!pdf) return;
+    return () => destroyPdfDoc(pdf);
+  }, [pdf]);
 
   /* ── Restore scroll position + repaint when tab becomes active again ─────── */
   useEffect(() => {
@@ -1304,10 +1407,8 @@ export const PDFViewer: React.FC<Props> = ({
           }
           const scrollTop = scrollRef.current.scrollTop;
           const viewportH = scrollRef.current.clientHeight;
-      if (cumulativeOffsets.length > 1 && viewportH > 0) {
-            const firstVisible = getPageAtOffset(Math.max(0, scrollTop - BUFFER_PX));
-            const lastVisible = Math.min(numPages, getPageAtOffset(scrollTop + viewportH + BUFFER_PX));
-            setVisibleRange([firstVisible, lastVisible]);
+          if (cumulativeOffsets.length > 1 && viewportH > 0) {
+            setVisibleRange(getVisibleRange(scrollTop, viewportH));
             const centerY = scrollTop + viewportH / 2;
             setCurrentPage(getPageAtOffset(centerY));
           }
@@ -1317,7 +1418,7 @@ export const PDFViewer: React.FC<Props> = ({
         });
       }
     }
-  }, [isActive, pageMeta, loading, zoom, numPages, cumulativeOffsets, getPageAtOffset]);
+  }, [isActive, pageMeta, loading, zoom, numPages, cumulativeOffsets, getPageAtOffset, getVisibleRange]);
 
   /* ── Guard against stale tab activation (React batching edge case) ─────────
      React may batch multiple state updates so the effect above sees
@@ -1367,7 +1468,7 @@ export const PDFViewer: React.FC<Props> = ({
               wasVisible = true;
               // Slight delay to let the browser finish laying out the elements
               requestAnimationFrame(() => {
-                setRenderNonce((n) => n + 1);
+                if (isActiveRef.current) setRenderNonce((n) => n + 1);
               });
             }
           } else {
@@ -1416,13 +1517,10 @@ export const PDFViewer: React.FC<Props> = ({
 
     // Update visibleRange now — setting scrollTop fires the scroll event
     // asynchronously, so without this the first render after a jump still
-    // shows the old range and the target page renders as a blank placeholder.
+    // shows the old range.
     const viewportH = el.clientHeight || 600;
-    const firstVisible = getPageAtOffset(Math.max(0, target - BUFFER_PX));
-    const lastVisible = Math.min(numPages, getPageAtOffset(target + viewportH + BUFFER_PX));
-    setVisibleRange([firstVisible, lastVisible]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialPage, scrollNonce, perPageMeta, loading, getPageTop, getPageAtOffset, numPages]);
+    setVisibleRange(getVisibleRange(target, viewportH));
+  }, [initialPage, scrollNonce, perPageMeta, loading, getPageTop, getVisibleRange]);
 
   /* ── Annotations ─────────────────────────────────────────────────────────── */
   const loadAnnotations = useCallback(() => {
@@ -1444,7 +1542,6 @@ export const PDFViewer: React.FC<Props> = ({
     const unsub = window.electronAPI.onAnnotationsSaved((savedPath) => {
       const normalizedSaved = savedPath.replace(/\\/g, "/").toLowerCase();
       if (normalizedSaved === normalizedLocal) {
-        deleteCachedPdf(filePath);
         loadAnnotations();
         setPdfLoadNonce((n) => n + 1);
       }
@@ -1458,7 +1555,6 @@ export const PDFViewer: React.FC<Props> = ({
     const unsub = window.electronAPI.onPdfFileChanged((changedPath) => {
       const normalizedChanged = changedPath.replace(/\\/g, "/").toLowerCase();
       if (normalizedChanged !== normalizedLocal) return;
-      deleteCachedPdf(filePath);
       setPdfLoadNonce((n) => n + 1);
       loadAnnotations();
     });
@@ -1839,8 +1935,6 @@ export const PDFViewer: React.FC<Props> = ({
         return;
       }
 
-      // Invalidate cache since file changed
-      deleteCachedPdf(filePath);
       try {
         await window.electronAPI.writeFile(filePath, new Uint8Array(savedBytes));
       } catch (writeErr) {
@@ -2019,16 +2113,20 @@ export const PDFViewer: React.FC<Props> = ({
       }
     }
 
-    // Find all text layers in the scroll container
+    // Find all mounted page wrappers in the scroll container.  Only pages
+    // inside the virtualised window exist in the DOM, so read the page number
+    // from data-page-number instead of relying on sibling index.
     const scrollInner = container.querySelector(".pdf-scroll-inner");
     if (!scrollInner) return;
-    const pageWrappers = scrollInner.children;
+    const pageWrappers = Array.from(
+      scrollInner.querySelectorAll<HTMLElement>(".pdf-page-wrapper[data-page-number]"),
+    );
 
-    for (let pIdx = 0; pIdx < pageWrappers.length; pIdx++) {
-      const pageNum = pIdx + 1;
+    for (const wrapper of pageWrappers) {
+      const pageNum = Number(wrapper.dataset.pageNumber);
+      if (!Number.isFinite(pageNum) || pageNum < 1) continue;
       const info = pageTextsRef.current.get(pageNum);
       if (!info) continue;
-      const wrapper = pageWrappers[pIdx];
       const textLayer = wrapper.querySelector(".textLayer");
       if (!textLayer) continue;
 
@@ -2185,7 +2283,6 @@ export const PDFViewer: React.FC<Props> = ({
       };
     }
     if (opts?.forceDiskRead) {
-      deleteCachedPdf(filePath);
       setAnnotations([]);
       setPendingAnnotations([]);
       setDeletedAnnotationIds(new Set());
@@ -2364,24 +2461,18 @@ export const PDFViewer: React.FC<Props> = ({
     // Update visible range in the same synchronous flush
     const viewportH = el.clientHeight;
     if (cumulativeOffsets.length < 2 || viewportH <= 0) return;
-    let firstVisible = getPageAtOffset(Math.max(0, scrollTop - BUFFER_PX));
-    const lastVisible = Math.min(
-      numPages,
-      getPageAtOffset(scrollTop + viewportH + BUFFER_PX),
-    );
-    // Keep the drag-anchor page mounted so its DOM nodes stay alive
-    if (activeDragAnchorPage != null) {
-      firstVisible = Math.min(firstVisible, activeDragAnchorPage);
-    }
-    setVisibleRange([firstVisible, lastVisible]);
-  }, [zoom, pageMeta, numPages, cumulativeOffsets, getPageAtOffset]);
+    setVisibleRange(getVisibleRange(scrollTop, viewportH));
+  }, [zoom, pageMeta, cumulativeOffsets, getVisibleRange]);
 
   /* ── Scroll-based virtualization + page tracking ──────────────────────────── */
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !pageMeta) return;
 
+    let rafId: number | null = null;
+
     const computeRange = () => {
+      rafId = null;
       const scrollTop = el.scrollTop;
       const viewportH = el.clientHeight;
       // Skip when hidden (display:none) or no page data yet
@@ -2394,23 +2485,26 @@ export const PDFViewer: React.FC<Props> = ({
       const centerY = scrollTop + viewportH / 2;
       setCurrentPage(getPageAtOffset(centerY));
 
-      let firstVisible = getPageAtOffset(Math.max(0, scrollTop - BUFFER_PX));
-      let lastVisible = Math.min(
-        numPages,
-        getPageAtOffset(scrollTop + viewportH + BUFFER_PX),
+      const [first, last] = getVisibleRange(scrollTop, viewportH);
+      setVisibleRange((prev) =>
+        prev[0] === first && prev[1] === last ? prev : [first, last],
       );
-      // Keep the drag-anchor page mounted so its DOM nodes stay alive
-      if (activeDragAnchorPage != null) {
-        firstVisible = Math.min(firstVisible, activeDragAnchorPage);
-        lastVisible = Math.max(lastVisible, activeDragAnchorPage);
-      }
-      setVisibleRange([firstVisible, lastVisible]);
+    };
+
+    // Throttle to one range computation per animation frame; without this a
+    // fast wheel/trackpad scroll fires dozens of state updates per frame.
+    const onScroll = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(computeRange);
     };
 
     computeRange();
-    el.addEventListener("scroll", computeRange, { passive: true });
-    return () => el.removeEventListener("scroll", computeRange);
-  }, [cumulativeOffsets, numPages, getPageAtOffset]);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [pageMeta, cumulativeOffsets, getPageAtOffset, getVisibleRange]);
 
   /* ── Scroll to current page when rotation changes ─────────────────────────── */
   const rotationRef = useRef(rotation);
@@ -2422,55 +2516,76 @@ export const PDFViewer: React.FC<Props> = ({
     }
   }, [rotation, currentPage, zoom, pageMeta]);
 
-  /* ── Refit scale + force re-render when container goes hidden → visible ──── */
+  /* ── Refit scale when the container width changes ─────────────────────────
+     Rebuilds page dimensions only when the real layout width changes.  The old
+     implementation re-fetched every page whenever the tab went hidden→visible,
+     which stalled large documents for seconds on every tab switch. */
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !pdf || loading) return;
 
+    const rebuildForWidth = async (containerW: number) => {
+      const token = ++layoutRebuildTokenRef.current;
+      lastLayoutWidthRef.current = containerW;
+
+      try {
+        const page1 = await pdf.getPage(1);
+        const vp1 = page1.getViewport({ scale: 1 });
+        const newBase = (containerW - 32) / vp1.width;
+        if (!Number.isFinite(newBase) || newBase <= 0) return;
+        // Sub-pixel width changes don't justify a full metadata rebuild.
+        if (Math.abs(newBase - baseScaleRef.current) < 0.001) return;
+
+        const vp = page1.getViewport({ scale: newBase });
+        const page1Meta: PageMeta = {
+          width: Math.floor(vp.width),
+          height: Math.floor(vp.height),
+        };
+        const allMeta = await buildPageMeta(
+          pdf,
+          pdf.numPages,
+          newBase,
+          page1Meta,
+          () => layoutRebuildTokenRef.current !== token,
+        );
+        if (layoutRebuildTokenRef.current !== token || !allMeta) return;
+
+        baseScaleRef.current = newBase;
+        setPageMeta(page1Meta);
+        setPerPageMeta(allMeta);
+
+        // Restore saved scroll position after pageMeta update triggers layout.
+        requestAnimationFrame(() => {
+          if (savedScrollTopRef.current != null && scrollRef.current) {
+            scrollRef.current.scrollTop = savedScrollTopRef.current;
+          }
+          setRenderNonce((n) => n + 1);
+        });
+      } catch (err) {
+        console.error("[PDFViewer] layout rebuild failed", err);
+      }
+    };
+
     const ro = new ResizeObserver(() => {
-      const prev = prevContainerSizeRef.current;
       const w = el.clientWidth;
       const h = el.clientHeight;
-      const wasHidden = prev.w === 0 || prev.h === 0;
-      const nowVisible = w > 0 && h > 0;
-      prevContainerSizeRef.current = { w, h };
-
-      if (wasHidden && nowVisible) {
-        // Recompute the fit-scale with the real container width in case the
-        // PDF was loaded while the tab was hidden (display:none → clientWidth=0)
-        (async () => {
-          const page1 = await pdf.getPage(1);
-          const vp1 = page1.getViewport({ scale: 1 });
-          const newBase = (w - 32) / vp1.width;
-          baseScaleRef.current = newBase;
-          const vp = page1.getViewport({ scale: newBase });
-          setPageMeta({
-            width: Math.floor(vp.width),
-            height: Math.floor(vp.height),
-          });
-          // Recompute all page dimensions with the new base scale
-          const n = pdf.numPages;
-          const newAllMeta: PageMeta[] = [];
-          for (let pi = 1; pi <= n; pi++) {
-            const pg = await pdf.getPage(pi);
-            const pgvp = pg.getViewport({ scale: newBase });
-            newAllMeta.push({ width: Math.floor(pgvp.width), height: Math.floor(pgvp.height) });
-          }
-          setPerPageMeta(newAllMeta);
-          // Restore saved scroll position after pageMeta update triggers layout
-          requestAnimationFrame(() => {
-            if (savedScrollTopRef.current != null && el) {
-              el.scrollTop = savedScrollTopRef.current;
-            }
-            // Force GPU-discarded canvases to re-render
-            setRenderNonce((n) => n + 1);
-          });
-        })().catch(console.error);
-      }
+      if (w <= 0 || h <= 0) return;
+      const prevW = lastLayoutWidthRef.current;
+      // Ignore sub-pixel jitter and the ~15px scrollbar toggle that happens
+      // when zooming across the fit-to-width threshold; otherwise refitting
+      // could oscillate (wider page → scrollbar → refit narrower → …).
+      const delta = Math.abs(w - prevW);
+      const relative = prevW > 0 ? delta / prevW : 1;
+      if (prevW > 0 && delta < 24 && relative < 0.02) return;
+      void rebuildForWidth(w);
     });
 
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      // Invalidate any in-flight rebuild so its results are ignored.
+      layoutRebuildTokenRef.current++;
+    };
   }, [pdf, loading]);
 
   /* ── Re-render canvases when window regains focus / becomes visible ───────
@@ -2480,6 +2595,9 @@ export const PDFViewer: React.FC<Props> = ({
      visible PDFPage to re-paint. ──────────────────────────────────────────── */
   useEffect(() => {
     const repaintCanvases = () => {
+      // Only repaint the active tab; hidden PDF tabs stay mounted but must
+      // not thrash every page canvas on window focus.
+      if (!isActiveRef.current) return;
       // Only repaint when the page is actually visible
       if (document.visibilityState === "visible") {
         setRenderNonce((n) => n + 1);
@@ -2496,35 +2614,36 @@ export const PDFViewer: React.FC<Props> = ({
 
   /* ── Build page list with virtualization ──────────────────────────────────── */
   const pageList = useMemo(() => {
-    if (!pdf || perPageMeta.length === 0) return null;
+    if (!pdf || perPageMeta.length === 0 || cumulativeOffsets.length < 2) {
+      return null;
+    }
     const scale = baseScaleRef.current * zoom;
-    const [lo, hi] = visibleRange;
+    const lo = Math.max(1, Math.min(visibleRange[0], numPages));
+    const hi = Math.max(lo, Math.min(visibleRange[1], numPages));
+    const totalHeight = cumulativeOffsets[cumulativeOffsets.length - 1] ?? 0;
+    const items: React.ReactNode[] = [];
 
-    return Array.from({ length: numPages }, (_, i) => {
-      const pageNum = i + 1;
+    // Top spacer stands in for every off-screen page before the window.
+    const topHeight = cumulativeOffsets[lo - 1] ?? 0;
+    if (topHeight > 0) {
+      items.push(
+        <div
+          key="pdf-top-spacer"
+          style={{ height: topHeight, flexShrink: 0, width: 1 }}
+        />,
+      );
+    }
+
+    for (let pageNum = lo; pageNum <= hi; pageNum++) {
       const pgSize = getPageCssSize(pageNum);
-      const cssW = pgSize.w;
-      const cssH = pgSize.h;
-
-      // Only render pages near the viewport; placeholders for the rest
-      if (pageNum < lo || pageNum > hi) {
-        return (
-          <PagePlaceholder
-            key={`ph-${pageNum}`}
-            cssWidth={cssW}
-            cssHeight={cssH}
-          />
-        );
-      }
-
-      return (
+      items.push(
         <PDFPage
           key={`${filePath}-${pageNum}`}
           pdf={pdf}
           pageNum={pageNum}
           scale={scale}
-          cssWidth={cssW}
-          cssHeight={cssH}
+          cssWidth={pgSize.w}
+          cssHeight={pgSize.h}
           activeTool={activeTool}
           highlightColor={hlColor}
           fileId={effectiveFileId}
@@ -2537,10 +2656,25 @@ export const PDFViewer: React.FC<Props> = ({
           textColor={textColor}
           zoom={zoom}
           renderNonce={renderNonce}
+          currentPageRef={currentPageRef}
           rotation={rotation}
-        />
+        />,
       );
-    });
+    }
+
+    // Bottom spacer stands in for every off-screen page after the window.
+    const renderedEnd = cumulativeOffsets[hi] ?? totalHeight;
+    const bottomHeight = Math.max(0, totalHeight - renderedEnd);
+    if (bottomHeight > 0) {
+      items.push(
+        <div
+          key="pdf-bottom-spacer"
+          style={{ height: bottomHeight, flexShrink: 0, width: 1 }}
+        />,
+      );
+    }
+
+    return items;
   }, [
     pdf,
     perPageMeta,
@@ -2549,6 +2683,7 @@ export const PDFViewer: React.FC<Props> = ({
     numPages,
     getPageCssSize,
     visibleRange,
+    cumulativeOffsets,
     filePath,
     activeTool,
     hlColor,
@@ -2557,7 +2692,11 @@ export const PDFViewer: React.FC<Props> = ({
     mergedAnnotations,
     onAnnotationCreated,
     onAnnotationDeleted,
+    onAnnotationUpdated,
+    fontSize,
+    textColor,
     renderNonce,
+    currentPageRef,
   ]);
 
   /* ── Render ──────────────────────────────────────────────────────────────── */

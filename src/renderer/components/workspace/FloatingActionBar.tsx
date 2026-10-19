@@ -39,13 +39,11 @@ type Props = {
  * Resolve which page a text layer belongs to.
  */
 function getPageNum(textLayer: HTMLElement): number {
-  const wrapper = textLayer.parentElement;
-  if (!wrapper?.parentElement) return 1;
-  const siblings = wrapper.parentElement.children;
-  for (let i = 0; i < siblings.length; i++) {
-    if (siblings[i] === wrapper) return i + 1;
-  }
-  return 1;
+  // Read the page number from the wrapper attribute: sibling indexes are no
+  // longer reliable now that the viewer virtualises pages with spacers.
+  const wrapper = textLayer.closest('.pdf-page-wrapper') as HTMLElement | null;
+  const pageNum = Number(wrapper?.dataset.pageNumber);
+  return Number.isFinite(pageNum) && pageNum > 0 ? pageNum : 1;
 }
 
 /**
