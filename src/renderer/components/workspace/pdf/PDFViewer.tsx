@@ -57,9 +57,70 @@ const MAX_CANVAS_DIM = 8192;
 const MAX_OFFSCREEN_PIXELS = 8_000_000;
 const MAX_RENDER_DPR = 2;
 const MAX_CONCURRENT_RENDERS = 2;
-const MAX_MOUNTED_PAGES = 4;
-const PAGE_PREFETCH_NORMAL = 2;
-const PAGE_PREFETCH_ZOOMED = 1;
+/** Off-screen prefetch pages stay in the DOM so they are already painted when
+ *  the viewport reaches them.  They render at preview resolution (see
+ *  MAX_PREFETCH_PIXELS) and are upgraded when they become visible, so a wider
+ *  window costs very little memory. */
+const MAX_MOUNTED_PAGES = 8;
+const MAX_MOUNTED_PAGES_ZOOMED = 4;
+const PAGE_PREFETCH_NORMAL = 4;
+const PAGE_PREFETCH_ZOOMED = 2;
+const MAX_PREFETCH_PIXELS = 2_000_000;
+const MAX_PREFETCH_DIM = 4096;
+const PREFETCH_DPR = 1;
+
+/** Full-quality device pixel ratio for a visible page. */
+function getFullRenderDpr(): number {
+  return Math.min(window.devicePixelRatio || 1, MAX_RENDER_DPR);
+}
+
+/** Cheap viewport check used before the IntersectionObserver has fired. */
+function isElementOnScreen(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  const rect = el.getBoundingClientRect();
+  return (
+    rect.width > 0 &&
+    rect.height > 0 &&
+    rect.bottom > 0 &&
+    rect.top < window.innerHeight &&
+    rect.right > 0 &&
+    rect.left < window.innerWidth
+  );
+}
+
+/* ─── Page render generations ────────────────────────────────────────────────
+ * pdf.js shares one PDFPageProxy per page.  A render that was cancelled (page
+ * virtualised out during a fast scroll) must not call page.cleanup() while a
+ * newer render of the same page is still using it — that is how pages end up
+ * permanently blank.  Each render gets a generation token and cleanup only
+ * runs when it is still the latest one. */
+const pageRenderTokens = new WeakMap<PDFDocumentProxy, Map<number, number>>();
+
+function beginPageRender(pdf: PDFDocumentProxy, pageNum: number): number {
+  let tokens = pageRenderTokens.get(pdf);
+  if (!tokens) {
+    tokens = new Map();
+    pageRenderTokens.set(pdf, tokens);
+  }
+  const token = (tokens.get(pageNum) ?? 0) + 1;
+  tokens.set(pageNum, token);
+  return token;
+}
+
+function cleanupPageIfLatest(
+  pdf: PDFDocumentProxy,
+  pageNum: number,
+  token: number,
+  page: { cleanup: () => unknown },
+): void {
+  const tokens = pageRenderTokens.get(pdf);
+  if (tokens && tokens.get(pageNum) !== token) return;
+  try {
+    page.cleanup();
+  } catch {
+    /* page may be destroyed */
+  }
+}
 
 /** Module-level: page number where a drag-selection started.
  *  Used to keep that page mounted (skip virtualisation) so the
@@ -122,11 +183,12 @@ function acquireRenderSlot(priority: number): Promise<() => void> {
 function getSafeRenderScale(
   baseViewport: { width: number; height: number },
   requestedScale: number,
+  maxPixels: number = MAX_CANVAS_PIXELS,
+  maxDim: number = MAX_CANVAS_DIM,
 ): number {
   const area = Math.max(1, baseViewport.width * baseViewport.height);
-  const maxAreaScale = Math.sqrt(MAX_CANVAS_PIXELS / area);
-  const maxDimScale =
-    MAX_CANVAS_DIM / Math.max(baseViewport.width, baseViewport.height, 1);
+  const maxAreaScale = Math.sqrt(maxPixels / area);
+  const maxDimScale = maxDim / Math.max(baseViewport.width, baseViewport.height, 1);
   return Math.max(0.05, Math.min(requestedScale, maxAreaScale, maxDimScale));
 }
 
@@ -265,31 +327,84 @@ const PDFPage = React.memo(function PDFPage({
   const [visibilityTick, setVisibilityTick] = useState(0);
   const wasPageVisibleRef = useRef(false);
 
+  /* Paint state.  Until the first successful raster the page shows a loading
+     placeholder instead of a blank white sheet. */
+  const [painted, setPainted] = useState(false);
+  const hasPaintedRef = useRef(false);
+  const renderedDprRef = useRef(0);
+  const renderInFlightRef = useRef(false);
+  const effectSeqRef = useRef(0);
+  const renderRetryRef = useRef(0);
+  const renderRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   /* IntersectionObserver: when the wrapper becomes visible after being hidden,
      increment visibilityTick to force the render effect to re-run and
-     re-paint the canvas (GPU-backed bitmaps may have been discarded). */
+     re-paint the canvas (GPU-backed bitmaps may have been discarded).
+     Pages prefetched at preview resolution are upgraded to full resolution
+     the first time they enter the viewport. */
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
+    let repaintTimer: ReturnType<typeof setTimeout> | null = null;
+    let upgradeTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearTimers = () => {
+      if (repaintTimer) {
+        clearTimeout(repaintTimer);
+        repaintTimer = null;
+      }
+      if (upgradeTimer) {
+        clearTimeout(upgradeTimer);
+        upgradeTimer = null;
+      }
+    };
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           if (entry.isIntersecting) {
             if (!wasPageVisibleRef.current) {
               wasPageVisibleRef.current = true;
+              if (
+                hasPaintedRef.current &&
+                renderedDprRef.current < getFullRenderDpr() - 0.05
+              ) {
+                // Painted as an off-screen preview — replace it with a
+                // full-resolution raster once the page has settled in view.
+                // Delaying avoids churning renders (and blank frames) while
+                // the user is still scrolling through it.
+                if (upgradeTimer) clearTimeout(upgradeTimer);
+                upgradeTimer = setTimeout(() => {
+                  upgradeTimer = null;
+                  setVisibilityTick((t) => t + 1);
+                }, 180);
+              } else if (!hasPaintedRef.current && !renderInFlightRef.current) {
+                // The page was never painted (preview render was cancelled
+                // or failed while off-screen).  Nudge a repaint so it cannot
+                // stay blank after scrolling into view.
+                if (repaintTimer) clearTimeout(repaintTimer);
+                repaintTimer = setTimeout(() => {
+                  repaintTimer = null;
+                  if (!hasPaintedRef.current && !renderInFlightRef.current) {
+                    setVisibilityTick((t) => t + 1);
+                  }
+                }, 200);
+              }
             } else {
               // Was previously visible, became hidden, now visible again
               setVisibilityTick((t) => t + 1);
             }
           } else {
             wasPageVisibleRef.current = false;
+            clearTimers();
           }
         }
       },
       { threshold: 0 },
     );
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      clearTimers();
+    };
   }, []);
 
   /* Track whether a size change is rotation (non-uniform) — the render effect
@@ -326,10 +441,10 @@ const PDFPage = React.memo(function PDFPage({
     (async () => {
       try {
         const page = await pdf.getPage(pageNum);
-        if (cancelled) { page.cleanup(); return; }
+        if (cancelled) return;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const rawAnns: any[] = await page.getAnnotations();
-        if (cancelled) { page.cleanup(); return; }
+        if (cancelled) return;
         const viewport = page.getViewport({ scale: 1, rotation });
         const naturalHeight = viewport.height;
         const links = rawAnns
@@ -338,7 +453,6 @@ const PDFPage = React.memo(function PDFPage({
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           .map((a: any) => ({ rect: a.rect as [number, number, number, number], url: a.url as string, naturalHeight }));
         setLinkAnns(links);
-        page.cleanup();
       } catch { /* ignore */ }
     })();
     return () => { cancelled = true; };
@@ -369,6 +483,23 @@ const PDFPage = React.memo(function PDFPage({
     canvas.addEventListener('contextlost', onContextLost);
     canvas.addEventListener('contextrestored', onContextRestored);
 
+    const renderToken = beginPageRender(pdf, pageNum);
+    const effectSeq = ++effectSeqRef.current;
+    renderInFlightRef.current = true;
+
+    const cleanupPage = (page: { cleanup: () => unknown }): void =>
+      cleanupPageIfLatest(pdf, pageNum, renderToken, page);
+
+    const scheduleRetry = (): void => {
+      if (cancelled || renderRetryRef.current >= 3) return;
+      renderRetryRef.current++;
+      if (renderRetryTimerRef.current) clearTimeout(renderRetryTimerRef.current);
+      renderRetryTimerRef.current = setTimeout(() => {
+        renderRetryTimerRef.current = null;
+        if (!cancelled) setVisibilityTick((t) => t + 1);
+      }, 150 * renderRetryRef.current);
+    };
+
     const doRender = async () => {
       // Wait for a global render slot before parsing/rasterising.  Priority is
       // the distance from the visible page so the page under the viewport is
@@ -383,26 +514,35 @@ const PDFPage = React.memo(function PDFPage({
       try {
         const page = await pdf.getPage(pageNum);
         if (cancelled) {
-          try { page.cleanup(); } catch { /* page may be destroyed */ }
+          cleanupPage(page);
           return;
         }
 
-        const rawDpr = window.devicePixelRatio || 1;
-        // Cap DPR to avoid enormous canvas sizes on high-DPI displays,
-        // which cause image-heavy PDFs to render very slowly.
-        const dpr = Math.min(rawDpr, MAX_RENDER_DPR);
+        // Off-screen pages are prefetched at preview quality: they paint
+        // several times faster and use a fraction of the canvas memory, so
+        // the pages below/above the viewport are already painted when a fast
+        // scroll reaches them.  The IntersectionObserver upgrades them to
+        // display resolution once they are actually on screen.
+        const onScreen = isElementOnScreen(wrapRef.current);
+        const fullDpr = getFullRenderDpr();
+        const dpr = onScreen ? fullDpr : Math.min(fullDpr, PREFETCH_DPR);
         const cssViewport = page.getViewport({ scale, rotation });
         // Absolute pixel scale, clamped so the canvas stays inside the memory
         // budget.  The canvas is still laid out at cssWidth x cssHeight, so
         // text and annotation coordinates are unaffected by the clamp.
         const baseViewport = page.getViewport({ scale: 1, rotation });
-        const requestedScale = scale * dpr;
-        const renderScale = getSafeRenderScale(baseViewport, requestedScale);
+        const renderScale = getSafeRenderScale(
+          baseViewport,
+          scale * dpr,
+          onScreen ? MAX_CANVAS_PIXELS : MAX_PREFETCH_PIXELS,
+          onScreen ? MAX_CANVAS_DIM : MAX_PREFETCH_DIM,
+        );
         const canvasViewport = page.getViewport({ scale: renderScale, rotation });
 
         // For rotation: blank the canvas immediately at the new size so the
         // browser doesn't stretch old content to the wrong aspect ratio.
         if (sizeChangeIsRotation.current) {
+          setPainted(false);
           canvas.width = Math.floor(canvasViewport.width);
           canvas.height = Math.floor(canvasViewport.height);
           canvas.style.width = `${cssWidth}px`;
@@ -423,6 +563,9 @@ const PDFPage = React.memo(function PDFPage({
           renderTarget.width = Math.floor(canvasViewport.width);
           renderTarget.height = Math.floor(canvasViewport.height);
         } else {
+          // Rendering straight into the visible canvas clears it.  Cover the
+          // white/empty surface with the loading placeholder while it paints.
+          setPainted(false);
           canvas.width = Math.floor(canvasViewport.width);
           canvas.height = Math.floor(canvasViewport.height);
           canvas.style.width = `${cssWidth}px`;
@@ -433,7 +576,8 @@ const PDFPage = React.memo(function PDFPage({
 
         const renderCtx = renderTarget.getContext("2d");
         if (!renderCtx || cancelled) {
-          try { page.cleanup(); } catch { /* page may be destroyed */ }
+          cleanupPage(page);
+          if (!cancelled) scheduleRetry();
           return;
         }
 
@@ -447,12 +591,15 @@ const PDFPage = React.memo(function PDFPage({
           await task.promise;
         } catch (err: any) {
           // RenderingCancelledException is expected — not a real error
-          if (err?.name !== "RenderingCancelledException") console.error(err);
-          try { page.cleanup(); } catch { /* page may be destroyed */ }
+          if (err?.name !== "RenderingCancelledException") {
+            console.error(err);
+            scheduleRetry();
+          }
+          cleanupPage(page);
           return;
         }
         if (cancelled) {
-          try { page.cleanup(); } catch { /* page may be destroyed */ }
+          cleanupPage(page);
           return;
         }
 
@@ -468,10 +615,37 @@ const PDFPage = React.memo(function PDFPage({
 
           const ctx = canvas.getContext("2d");
           if (!ctx || cancelled) {
-            try { page.cleanup(); } catch { /* page may be destroyed */ }
+            cleanupPage(page);
+            if (!cancelled) scheduleRetry();
             return;
           }
           ctx.drawImage(renderTarget, 0, 0);
+        }
+
+        // Raster is complete.  Show the page and free the rasterisation slot
+        // immediately — the text layer below is cheap compared to page
+        // rasterisation and must not hold up pages that are about to scroll
+        // into view.
+        hasPaintedRef.current = true;
+        renderedDprRef.current = dpr;
+        renderRetryRef.current = 0;
+        setPainted(true);
+        releaseSlot();
+
+        // The viewport may have caught up while this page was rendering as an
+        // off-screen preview.  Upgrade it to full resolution once it has been
+        // on screen for a moment (a fast scroll can carry it away again).
+        if (
+          dpr < fullDpr - 0.05 &&
+          !cancelled &&
+          isElementOnScreen(wrapRef.current)
+        ) {
+          renderRetryTimerRef.current = setTimeout(() => {
+            renderRetryTimerRef.current = null;
+            if (!cancelled && isElementOnScreen(wrapRef.current)) {
+              setVisibilityTick((t) => t + 1);
+            }
+          }, 180);
         }
 
       textLayerDiv.innerHTML = "";
@@ -491,7 +665,7 @@ const PDFPage = React.memo(function PDFPage({
         disableNormalization: true,
       });
       if (cancelled) {
-        try { page.cleanup(); } catch { /* page may be destroyed */ }
+        cleanupPage(page);
         return;
       }
 
@@ -503,7 +677,7 @@ const PDFPage = React.memo(function PDFPage({
       });
       await tl.render();
       if (cancelled) {
-        try { page.cleanup(); } catch { /* page may be destroyed */ }
+        cleanupPage(page);
         return;
       }
 
@@ -921,15 +1095,25 @@ const PDFPage = React.memo(function PDFPage({
       cleanupSelectionRef.dblclick = onDblClick;
       cleanupSelectionRef.div = textLayerDiv;
 
-        try { page.cleanup(); } catch { /* page may be destroyed */ }
+        cleanupPage(page);
       } finally {
         releaseSlot();
+        if (effectSeqRef.current === effectSeq) {
+          renderInFlightRef.current = false;
+        }
       }
     };
     doRender().catch(console.error);
 
     return () => {
       cancelled = true;
+      if (effectSeqRef.current === effectSeq) {
+        renderInFlightRef.current = false;
+      }
+      if (renderRetryTimerRef.current) {
+        clearTimeout(renderRetryTimerRef.current);
+        renderRetryTimerRef.current = null;
+      }
       // Remove GPU context listeners
       try {
         canvas.removeEventListener('contextlost', onContextLost);
@@ -1023,6 +1207,12 @@ const PDFPage = React.memo(function PDFPage({
           pointerEvents: "none",
         }}
       />
+      {!painted && (
+        <div className="pdf-page-placeholder" aria-hidden="true">
+          <div className="pdf-page-placeholder__spinner" />
+          <span>Page {pageNum}</span>
+        </div>
+      )}
       <div ref={textLayerRef} className="textLayer" />
       {/* ── PDF link annotation overlays ── */}
       {linkAnns.map((link, i) => (
@@ -1253,14 +1443,25 @@ export const PDFViewer: React.FC<Props> = ({
 
       let first = firstVisible;
       let last = lastVisible;
-      const prefetch = zoom > 1.5 ? PAGE_PREFETCH_ZOOMED : PAGE_PREFETCH_NORMAL;
+      const zoomed = zoom > 1.5;
+      const prefetch = zoomed ? PAGE_PREFETCH_ZOOMED : PAGE_PREFETCH_NORMAL;
+      const maxMounted = zoomed ? MAX_MOUNTED_PAGES_ZOOMED : MAX_MOUNTED_PAGES;
+      // Bias the window slightly forward: readers scroll down far more often
+      // than up, and pages already painted below the viewport are what keep a
+      // fast scroll from showing blank sheets.
       for (
         let d = 0;
-        d < prefetch && last - first + 1 < MAX_MOUNTED_PAGES;
+        d < prefetch && last - first + 1 < maxMounted;
         d++
       ) {
-        if (first > 1) first--;
-        if (last < numPages && last - first + 1 < MAX_MOUNTED_PAGES) last++;
+        if (last < numPages && last - first + 1 < maxMounted) last++;
+        if (
+          d < prefetch - 1 &&
+          first > 1 &&
+          last - first + 1 < maxMounted
+        ) {
+          first--;
+        }
       }
 
       // Keep the drag-anchor page mounted so its DOM nodes stay alive.
@@ -2021,7 +2222,6 @@ export const PDFViewer: React.FC<Props> = ({
           .filter((item: any) => "str" in item)
           .map((item: any) => item.str as string);
         texts.set(i, { items, fullText: items.join("") });
-        page.cleanup();
       }
       if (!cancelled) pageTextsRef.current = texts;
       // trigger match recomputation
