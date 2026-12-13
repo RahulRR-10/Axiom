@@ -99,7 +99,7 @@ On top of that, Axiom adds **vault-grounded Q&A**:
 
 Every source has a **▶ expand toggle** so you can read the raw chunk inline without disrupting the chat view. Two modes, one panel: freeform chat with any AI, or vault-grounded answers pulled from your actual notes and PDFs.
 
-> **Spoofing & Auth** — Electron fingerprints are stripped and replaced with real Chrome headers (`User-Agent`, `sec-ch-ua`, `accept-language`) so authentication with Google, Anthropic, and OpenAI works without interruption. Auth popups are intercepted and opened in correctly spoofed windows.
+> **Spoofing & Auth** — Every AI session uses one consistent Chromium identity with the Electron product token left in the `User-Agent`, and request headers are untouched, so authentication with Google, Anthropic, and OpenAI works without interruption. Google rejects clients that claim to be stock Chrome but lack Chrome's internals, so no Chrome client hints or JS fingerprint patches are forged. Auth popups are intercepted into real windows that share the same session.
 
 ### 🖥️ App Shell
 
@@ -317,7 +317,7 @@ src/
 │   │                                 # Startup order: initDb → checkModelCompatibility
 │   │                                 #   → warmEmbedCache → initEmbedders → startVaultWatcher
 │   ├── ai/
-│   │   ├── spoofing.ts               # Session partitions, header spoofing, auth proxy
+│   │   ├── spoofing.ts               # Session partitions, client identity, auth popups
 │   │   └── vaultInject.ts            # DOM injection into AI webviews
 │   ├── database/
 │   │   ├── schema.ts                 # SQLite connection, WAL pragmas, migration runner
@@ -437,7 +437,7 @@ All renderer ↔ main communication is funnelled through a typed `electronAPI` o
 
 | Channel | Direction | Description |
 |---|---|---|
-| `ai:getPreloadPath` | invoke | Path to the webview spoofing preload script |
+| `ai:getPreloadPath` | invoke | Path to the webview identity preload script |
 | `ai:register-webview` | send | Register a webview under its provider name |
 | `ai:vault-inject` | invoke | Build + inject grounded prompt into the active AI webview |
 
